@@ -3149,3 +3149,10 @@ now prints the command when nobody was asked, and previews every bash call's
 output (20 lines, then "... N more lines"; control and malformed bytes show as
 "?"). The model still gets the full output. `barb_tests` checks it over the
 serial console.
+
+Barb updated to 064f013. The barb repository now holds two versions, `c/`
+(the one built here) and `rust/`; `vendor/barb` comes from `c/`. Here the new
+C brings compaction of a long conversation (`core/compact.c`, which the
+Makefile picks up by itself) and `/verbose`, which shows the model's thinking.
+Saved conversations are not wired up on Ringtail yet. `barb_tests` pass
+unchanged.

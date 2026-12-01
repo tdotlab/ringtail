@@ -277,7 +277,7 @@ with `tk.c`. pleroma never waits on a client: a full queue drops events.
 | the network below TCP, DHCP | `net/net.c`, `udp.c`, `dhcp.c`, `dhcpmsg.c` | `test_netmsg`, `tests/net_peer.py` |
 | TCP | `net/tcp.c` (engine), `tcpsock.c` (kernel side) | `test_tcp`, `tcptest` |
 | DNS, SNTP | `programs/lib/dns.c`, `dnsmsg.c`, `ntpmsg.c`, `programs/net/sntp.c` | `test_netmsg`, `tests/dns_server.py`, `tests/ntp_server.py` |
-| barb, the coding agent | the barb repository (`src/core`, `src/ringtail`), then its `tools/to_ringtail.sh`; `vendor/barb` here is a copy | `barb_tests` in `qemu_test.py`; the core's own tests in the barb repository |
+| barb, the coding agent | the barb repository's C version (`c/src/core`, `c/src/ringtail`), then its `c/tools/to_ringtail.sh`; `vendor/barb` here is a copy | `barb_tests` in `qemu_test.py`; the core's own tests in the barb repository |
 | fetch -d, -H, -e, -t | `programs/net/fetch.c` | `post_tests` in `qemu_test.py` |
 | TLS, certificates, crypto | `programs/lib/tls.c`, `x509.c`, `sig.c`, `aesgcm.c`, `chachapoly.c`, `x25519.c` | `test_tls`, `test_x509`, `test_sig`, `test_crypto` (`gen_*` scripts make the cases) |
 | the shell language | `programs/lib/shcore.c`, `sh.h` | `test_sh` (cases from `gen_sh_cases.py`, run against dash and bash) |
@@ -294,9 +294,9 @@ Every `.c` file one folder down in `src/programs` is a program: `apps`
 (the big interactive ones), `files`, `text`, `net` and `util`. The
 Makefile finds them, so a new program is a new file. The one exception
 is `barb`, several files from `vendor/barb` (a copy of the barb
-repository's portable core and its Ringtail platform), which the
+repository's C version: its portable core and its Ringtail platform), which the
 Makefile links into one program; change it in the barb repository and
-copy it over with that repository's `tools/to_ringtail.sh`. Its core
+copy it over with that repository's `c/tools/to_ringtail.sh`. Its core
 includes `<string.h>`, which `vendor/barb/include` points at `lib.h`. Each one links
 statically against `crt0.o` and `libu.a`, an archive, so a program pulls
 in only the parts it uses. Programs go flat into the root of the disk
