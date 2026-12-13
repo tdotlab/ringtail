@@ -1,8 +1,9 @@
 # Plan: job control, then fork and exec
 
 A design for two items in `TODO.md` ("Job control" under "Keep for Opus
-on high", and "fork/exec" at the end). Phases 1 and 2 are built, as
-described below where they differ from the first draft; the rest is not.
+on high", and "fork/exec" at the end). Phases 1 to 4, job control, are
+built, as described below where they differ from the first draft;
+phases 5 to 8, fork and exec, are not.
 It was written against `ed641ba` and checked against the code then; read
 the files it names again before starting a phase, since line-level details
 drift. "What there is now" describes the code before phase 1.
@@ -187,6 +188,19 @@ on a running program returns to the prompt; a background `cat` that reads
 the terminal stops instead of taking input; the mode comes back after
 `fg`.
 
+As built: Ctrl+Z is not sent while a program owns the display (it reads
+scancodes itself), only on the console otherwise and on any pty. A
+cooked line half typed when Ctrl+Z comes is dropped. With SIGTTOU
+ignored, blocked or the job orphaned, a mode change from the background
+fails with EPERM rather than going through as on Linux: the old refusal
+stays, since a background program flipping the foreground's terminal to
+raw is the bug it was there for. The same cases make a background read
+fail with EIO. `file.c`'s `terminal_read` used to fail every background
+read with EIO before the tty saw it; that check is gone, and the tty
+decides (`background()`). The kept modes live in `kept[]` beside the
+handover entries, and `task_job_running` tells the handover that a job
+with only stopped members counts as gone.
+
 ## Phase 4: job control in the shell
 
 All in `shcore.c` (and `shos.c`), interactive shells only.
@@ -214,6 +228,18 @@ Tests: `gen_sh_cases.py` cases where bash --posix with `set -m` agrees
 (`sleep 1 & jobs; wait %1`, `kill %1`); interactive ones in `qemu_test.py`
 (Ctrl+Z, `jobs`, `bg`, `fg`, a stopped job when the shell exits). Update
 the README's shell paragraph and Limits.
+
+As built: job control is for the interactive shell only, so there are no
+`gen_sh_cases.py` cases (bash's `set -m` output is not what a script
+sees here); the tests are the job-control block in `qemu_test.py`. A
+foreground job that stops ends the rest of the command line, there are
+no `Done` lines, the table holds 32 jobs and forgets the oldest, and
+`wait` with no arguments also waits for a stopped job until Ctrl+C. A
+stage of a pipeline that the shell runs itself (a loop, a function) can
+still block if the program it writes to is stopped. saklas ignores
+SIGTSTP, SIGTTIN and SIGTTOU once it knows it is interactive, and every
+program it starts gets them at the default again, since spawn does not
+pass signal actions on.
 
 ## Phase 5: fork
 

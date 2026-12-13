@@ -370,13 +370,13 @@ so a cache there only lives as long as one program. A cache worth having is
 shared, which means the kernel or a daemon, and TTLs against a clock that
 `sntp` can move.
 
-**Job control.** SIGCHLD, SIGTSTP/SIGSTOP and SIGCONT, Ctrl+Z, and `fg`
-and `bg` in the shell. A stopped task is a new scheduler state, a stop has
-to reach the parent (SIGCHLD and a wait that sees it), and the terminal has
-to change hands when a job stops as well as when it ends. The design, in
-phases with tests, is `docs/FORK-AND-JOBS.md`; it does not need fork.
-Phases 1 and 2 are done (the signals, stopped tasks, restarted calls,
-`waitpid`); the terminal (Ctrl+Z, SIGTTIN/SIGTTOU) and the shell are not.
+**Job control, what is left.** It works (`docs/FORK-AND-JOBS.md`, phases
+1 to 4). Short of bash: a stop ends the rest of the command line where
+bash goes on to the next command, nothing prints `Done` when a background
+job ends, `wait` with no arguments waits on a stopped job, and a pipeline
+stage the shell runs itself (a loop) is not a job of its own, so Ctrl+Z
+cannot stop it and it can block on a stopped reader. Each is small; the
+first and the last need care in `shcore.c`'s pipeline code.
 
 **Clock discipline and better time.** Several servers and a choice between
 them, slewing instead of stepping, NTS. Each is a trust and design call.
@@ -418,4 +418,4 @@ refuses screens under 640x480, so there is no desktop in VGA text mode
 **fork/exec**, **finer kernel locks**, **IPv6**, and **TLS session resumption**: each one
 reaches into the scheduler, memory, the syscall interface or the protocol
 state machine, where a quiet mistake costs days. fork/exec is planned in
-`docs/FORK-AND-JOBS.md`, after job control.
+`docs/FORK-AND-JOBS.md`, phases 5 to 8.

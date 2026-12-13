@@ -45,7 +45,9 @@ typedef struct task {
     int exit_status;
     int joiners;           // tasks waiting in task_join; keeps the corpse around
     int stop_sig;          // what stopped it, while TASK_STOPPED
-    int stop_report;       // WAITED_STOPPED or WAITED_CONTINUED not yet seen by a wait, or 0
+    int stop_report;       // WAITED_STOPPED or WAITED_CONTINUED not yet seen by a wait for it, or 0
+    int job_stop_report;   // the same, not yet seen by a wait for its job: kept apart so
+                           // the shell waiting on a job takes nothing from a parent in it
     uint32_t wake_tick;    // for TASK_SLEEPING, and TASK_BLOCKED when timed
     void* wait_chan;
     int timed;             // blocked with a deadline (task_block_timeout)
@@ -134,6 +136,14 @@ void task_wait_job(int job);
 // *status, or 0 for WAIT_NOHANG with nothing to report, or an error.
 int task_wait(int id, int flags, int* status);
 int task_job_alive(int job);
+// A live task of the job is not stopped.
+int task_job_running(int job);
+// For a terminal, when the current task is in a background job and
+// reads it (SIGTTIN) or sets its mode (SIGTTOU): sends its job sig and
+// returns -EINTR, so the call starts again once the job is continued.
+// -EIO instead if that would not stop it or run a handler: the signal
+// is blocked or ignored, or its job is orphaned.
+int task_tty_stop(int sig);
 
 task_t* task_find(int id);
 int task_current_id(void);

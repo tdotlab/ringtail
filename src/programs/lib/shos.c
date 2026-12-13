@@ -80,3 +80,17 @@ void shos_job_done(int lead) {
     sys_wait_job(lead);
     sys_tty_fg(0);
 }
+
+int shos_job_wait(int lead, int flags, int* sig) {
+    int st = 0;
+    int r = sys_waitpid(-lead, &st, WAIT_STOPPED | WAIT_CONTINUED | ((flags & SHW_NOHANG) ? WAIT_NOHANG : 0));
+    *sig = r == WAITED_STOPPED ? st : 0;
+    switch (r) {
+    case WAITED_EXITED: return SHW_ENDED;
+    case WAITED_STOPPED: return SHW_STOPPED;
+    case WAITED_CONTINUED: return SHW_CONTINUED;
+    default: return r;
+    }
+}
+
+int shos_tty_fg(int lead) { return sys_tty_fg(lead); }

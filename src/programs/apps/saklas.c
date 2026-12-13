@@ -447,8 +447,23 @@ static int cmd_kill(int argc, char** argv) {
         }
         a = 2;
     }
+    if (argc != a + 1) return usage("kill");
+    if (argv[a][0] == '%') {  // a job: all of it, continued if stopped so it can end
+        int stopped;
+        int lead = sh_job_lead("kill", argv[a], &stopped);
+        if (lead < 0) return 1;
+        int r = sys_kill(-lead, sig);
+        if (r >= 0 && stopped && sig && sig != SIGKILL && sig != SIGCONT && sig != SIGSTOP && sig != SIGTSTP) sys_kill(-lead, SIGCONT);
+        if (r < 0) {
+            err("kill", r);
+            return 1;
+        }
+        if (sig) printf("Sent SIG%s to job %s\n", signame(sig), argv[a]);
+        else printf("Job %s is there\n", argv[a]);
+        return 0;
+    }
     uint32_t id;
-    if (argc != a + 1 || parse_uint(argv[a], &id)) return usage("kill");
+    if (parse_uint(argv[a], &id)) return usage("kill");
     if ((int)id == sys_getpid()) {
         complain("The shell will not kill itself");
         return 1;
@@ -476,7 +491,7 @@ static const sh_builtin_t builtins[] = {
     { "history", SHB_PURE, cmd_history, "", "recent lines (Up/Down recall them)" },
     { "write", SHB_PURE, cmd_write, "<file> <text>", "replace a file's contents with a line" },
     { "tasks", SHB_PURE, cmd_tasks, "", "list tasks" },
-    { "kill", SHB_PURE, cmd_kill, "[-SIG] <id>", "send a task a signal (TERM); -l lists them" },
+    { "kill", SHB_PURE, cmd_kill, "[-SIG] <id|%job>", "send a task or a job a signal (TERM); -l lists them" },
     { "cpus", SHB_PURE, cmd_cpus, "", "the processors and what each one runs" },
     { "faults", SHB_PURE, cmd_faults, "", "recent faults" },
     { "mem", SHB_PURE, cmd_mem, "", "memory summary" },
@@ -809,6 +824,11 @@ int main(int argc, char** argv) {
     signal(SIGQUIT, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_interrupt);
+    // Ctrl+Z stops the job in the foreground, never the shell; and the
+    // shell may use the terminal whichever job has it.
+    signal(SIGTSTP, SIG_IGN);
+    signal(SIGTTIN, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
     free(malloc(128 * 1024));
     touch_stack();
     print("Type 'help' for commands.\n");
@@ -820,6 +840,7 @@ int main(int argc, char** argv) {
     size_t len = 0, cap = 0;
     for (;;) {
         more = len > 0;
+        if (!more) sh_jobs_notify();
         prompt();
         int n = read_line(line);
         if (n == -2) return 1;  // no terminal: nothing more to do

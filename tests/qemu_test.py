@@ -1041,7 +1041,7 @@ def tests(m, t):
 
     # A program that never yields cannot freeze the shell.
     out = m.run("run spin &")
-    busy = re.search(r"\[(\d+)\] started", out)
+    busy = re.search(r"task (\d+) started", out)
     t.check("a spinning program starts in the background", busy, out)
     start = time.time()
     out = m.run("uptime")
@@ -1350,7 +1350,7 @@ def tests(m, t):
     def both(what):
         return rb"(?s)(" + what + rb".*" + PROMPT + rb"|" + PROMPT + rb".*" + what + rb")"
     out = m.run("run sigtest wait &")
-    bg = re.search(r"\[(\d+)\] started", out)
+    bg = re.search(r"task (\d+) started", out)
     t.check("a program catching signals starts in the background", bg, out)
     if bg:
         time.sleep(0.5)
@@ -1367,7 +1367,7 @@ def tests(m, t):
     # A fault says what it was itself, so the shell adds nothing; a fault
     # signal sent by kill is no fault, and the kernel says that instead.
     out = m.run("sleep 30 &")
-    bg = re.search(r"\[(\d+)\] started", out)
+    bg = re.search(r"task (\d+) started", out)
     t.check("sleep starts in the background", bg, out)
     if bg:
         m.send("kill -SEGV " + bg.group(1) + "\r")
@@ -1393,6 +1393,93 @@ def tests(m, t):
     m.send("\x1c")
     out = m.expect(PROMPT, 5)
     t.check("but not a third Ctrl+\\, which sends SIGKILL", "[Killed]" in out, out)
+
+    # Job control: Ctrl+Z stops the foreground job; jobs, fg, bg and
+    # kill %job work on what the shell keeps.
+    m.send("run rawkeys\r")
+    m.expect(rb"raw mode on", 5)
+    m.send("\x1a")
+    out = m.expect(PROMPT, 5)
+    t.check("Ctrl+Z stops a raw program and gives the shell back", "^Z" in out and re.search(r"\[\d+\]\+\s+Stopped\s+rawkeys", out), out)
+    out = m.run("jobs")
+    t.check("jobs lists it as stopped", re.search(r"\[\d+\]\+\s+Stopped\s+rawkeys\n", out), out)
+    out = m.run("echo cooked")
+    t.check("the shell's terminal is cooked meanwhile", "cooked" in out, out)
+    m.send("fg\r")
+    m.expect(rb"rawkeys\r?\n", 5)
+    m.send("a")
+    out = m.expect(rb"keys: [^\n]*\n", 5)
+    t.check("fg brings it back in the raw mode it had", "keys: 61" in out, out)
+    m.send("\x03")
+    m.expect(PROMPT, 5)
+    out = plain(m.run("jobs"))
+    t.check("once it ends, jobs lists nothing", out.strip() == "", out)
+
+    m.send("sleep 30\r")
+    time.sleep(0.5)
+    m.send("\x1a")
+    out = m.expect(PROMPT, 5)
+    t.check("Ctrl+Z stops a program that is not reading", re.search(r"Stopped\s+sleep 30", out), out)
+    out = m.run("bg")
+    t.check("bg lets it go on in the background", re.search(r"\[\d+\]\+\s+Running\s+sleep 30 &", out), out)
+    out = m.run("jobs -l")
+    t.check("jobs -l shows it running, with its id", re.search(r"\[\d+\]\+ \d+\s+Running\s+sleep 30 &", out), out)
+    out = m.run("kill %sleep")
+    time.sleep(0.5)
+    jobs = m.run("jobs")
+    t.check("kill %prefix ends it", "Sent SIGTERM to job %sleep" in out and "sleep" not in jobs, (out, jobs))
+
+    # A job in the background that reads the terminal or sets its mode
+    # is stopped (SIGTTIN, SIGTTOU), and goes on in the foreground.
+    out = m.run("run rawkeys &")
+    t.check("a job started with & is numbered", re.search(r"\[\d+\] task \d+ started in the background", out), out)
+    time.sleep(0.5)
+    out = m.run("jobs")
+    t.check("setting the terminal's mode from the background stops it", re.search(r"Stopped\s+run rawkeys", out), out)
+    m.send("fg %run\r")
+    m.expect(rb"raw mode on", 5)
+    m.send("b")
+    out = m.expect(rb"keys: [^\n]*\n", 5)
+    t.check("fg %prefix lets it set the mode and read", "keys: 62" in out, out)
+    m.send("q")
+    m.expect(PROMPT, 5)
+    m.run("cat - &")
+    time.sleep(0.5)
+    out = m.run("jobs")
+    t.check("reading the terminal from the background stops a job", re.search(r"Stopped\s+cat -", out), out)
+    m.send("fg\r")
+    m.expect(rb"cat -\r?\n", 5)
+    m.send("hello\r")
+    out = m.expect(rb"hello\r?\n[^\n]*hello", 5)
+    m.send("\x04")
+    m.expect(PROMPT, 5)
+    t.check("and in the foreground it reads", True, out)
+
+    m.run("sleep 30 &")
+    m.run("sleep 31 &")
+    out = m.run("jobs")
+    t.check("the newest job is the current one, the one before it the previous",
+            re.search(r"\[1\]-\s+Running\s+sleep 30 &\n\[2\]\+\s+Running\s+sleep 31 &", out), out)
+    m.run("kill %-")
+    time.sleep(0.5)
+    out = m.run("jobs")
+    t.check("kill %- ends the previous job", "sleep 30" not in out and "sleep 31" in out, out)
+    m.run("kill %2")
+    out = m.run("kill %9")
+    t.check("a job that is not there is said", "no such job" in out, out)
+    out = m.run("fg")
+    t.check("fg with no jobs says so", "no such job" in out or "no current job" in out, out)
+    m.send("sleep 30\r")
+    time.sleep(0.5)
+    m.send("\x1a")
+    m.expect(PROMPT, 5)
+    out = m.run("exit")
+    t.check("exit with a job stopped only warns", "there are stopped jobs" in out, out)
+    out = m.run("exit")
+    t.check("a second exit goes", "starting a new one" in out, out)
+    time.sleep(0.5)
+    out = m.run("tasks")
+    t.check("and the stopped job is hung up with it", not re.search(r"\ssleep$", plain(out), re.M), out)
 
     # ANSI escapes position and colour text on the VGA screen.
     m.run("run ansi")
@@ -4576,7 +4663,7 @@ def tcp_tests(m, t):
                   'cp www/hi.txt "www/My Notes.txt"', "cp big.bin www/big.bin"]:
             m.run(c, timeout=20)
         out = m.run("run httpd -q www &")
-        srv = re.search(r"\[(\d+)\] started", out)
+        srv = re.search(r"task (\d+) started", out)
         t.check("httpd starts in the background", srv, out)
         time.sleep(1)
         get = lambda path, opts="": plain(m.run(f"fetch {opts} 127.0.0.1:8080{path}", timeout=30))
@@ -4831,7 +4918,7 @@ def parallel_checks(vm, t, name):
     jobs = []
     for _ in range(3):
         out = plain(vm.run("run spin &"))
-        got = re.search(r"\[(\d+)\] started", out)
+        got = re.search(r"task (\d+) started", out)
         if got:
             jobs.append(got.group(1))
     t.check(f"[{name}] three spinners start", len(jobs) == 3, out)

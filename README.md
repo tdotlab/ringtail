@@ -178,7 +178,9 @@ after a `syscall` and an `int 0x80` (with NMIs arriving meanwhile, from
 the QEMU monitor), stack growth and
 overflow, malloc, signals (`sigtest`: handlers, masks, nesting, faults caught
 and not, and every register around an asynchronous one; `stoptest`: stop,
-continue, `waitpid`, restarted calls and orphaned jobs), Ctrl+C on foreground jobs, background jobs, raw
+continue, `waitpid`, restarted calls and orphaned jobs), Ctrl+C on foreground jobs, background jobs, job
+control (Ctrl+Z, `jobs`, `fg`, `bg`, `kill %job`, and a background job
+stopped for reading the terminal or setting its mode), raw
 terminal mode, ANSI output (read back from the console's character grid through
 the QEMU monitor), an editing session in Octavo, file and directory commands,
 the timer rate (against the host's clock), the network card's
@@ -297,10 +299,12 @@ up, then starts SAKLAS from the disk, hands it the terminal, and starts a
 fresh one whenever it ends. A program that faults gets a signal for it
 (SIGSEGV, SIGFPE, SIGILL, SIGBUS or SIGTRAP); unless it catches that, it
 ends and the fault is logged (`faults` in the shell). The tty belongs to one
-foreground job, which receives keyboard input, Ctrl+C and Ctrl+\. A job
+foreground job, which receives keyboard input, Ctrl+C, Ctrl+\ and Ctrl+Z. A job
 can lend the terminal to a job it started and take it back once that job
-is gone, getting its own terminal mode back with it; that is how the
-shell runs a program in the foreground. It lends it as part of the spawn
+is gone or stopped, getting its own terminal mode back with it; that is how the
+shell runs a program in the foreground. The mode of a job that stopped
+is kept, and lending it the terminal again puts that mode back, so a
+program in raw mode that is stopped and brought back is still raw. It lends it as part of the spawn
 (`SPAWN_FOREGROUND`), so the program has the terminal before its first
 instruction rather than racing its parent for it.
 
@@ -308,7 +312,12 @@ Terminal: programs read the keyboard (or the serial port) through
 standard input, a line at a time by default. Raw mode hands over every
 key as it comes, with arrows, Home/End, PgUp/PgDn, Delete and F1-F12 as
 xterm escape sequences and Alt as an ESC prefix; with TTY_NOSIG, Ctrl+C
-is an ordinary byte. Ctrl+\ sends SIGQUIT in any mode, and a third press
+and Ctrl+Z are ordinary bytes. Ctrl+Z sends SIGTSTP to the foreground job
+(a line half typed in cooked mode is lost). A job in the background that
+reads the terminal gets SIGTTIN, and one that sets its mode gets SIGTTOU;
+either stops it at the default. If it ignores or blocks that signal, or
+the job is orphaned, the read fails with EIO and the mode change with
+EPERM instead (Linux lets that mode change through). Ctrl+\ sends SIGQUIT in any mode, and a third press
 within two seconds sends SIGKILL, so it works even on a program that
 catches SIGQUIT. `poll`
 waits up to a given number of ticks for input, so a program can redraw on a
@@ -336,7 +345,9 @@ if it is blocked. A stopped task holds its other signals until it goes
 on, except SIGKILL, which ends it where it stands. A task's parent gets
 SIGCHLD when it stops, goes on or ends, and `waitpid` (one task, or a
 whole job with a negative id) reports each stop and each continue once,
-as well as the end, and can return at once rather than wait. When a task
+as well as the end, and can return at once rather than wait. A wait for
+the task and a wait for its job each get the report: the shell waiting
+on a job takes nothing from a parent inside it. When a task
 ends, each job it started that has a stopped member gets SIGHUP and then
 SIGCONT, since nobody is left to wake it; and a job like that, whose
 starter is gone, ignores SIGTSTP, SIGTTIN and SIGTTOU at their default
@@ -668,7 +679,18 @@ shell that gets the variables, functions and parameters over descriptor
 `tasks` and `kill` see it. The language lives in
 `src/programs/lib/shcore.c`, apart from the console, so the host test
 (`tests/test_sh.c`) can check it against bash --posix on some 500 scripts.
-Ctrl+C stops every program in a pipeline. `tasks` lists what is running and
+Ctrl+C stops every program in a pipeline, and Ctrl+Z stops the lot and
+gives the prompt back. `jobs` lists what is stopped or running in the
+background (`jobs -l` adds the task ids), `fg` brings a job back to the
+foreground and `bg` lets a stopped one go on behind the prompt. A job is
+`%n` by its number, `%+` or `%%` for the current one (the one stopped
+last, or if none is stopped the one started last), `%-` for the one
+before it, or `%text` for the one whose command starts with text; `kill
+%job` signals all of it (and continues it if it was stopped, so the
+signal can end it), and `wait %job` waits for it. A job started with `&`
+says `[n] task id started in the background`, and one that stops behind
+the prompt is reported before the next one. `exit` with a job stopped
+only warns; a second `exit` goes, and the stopped jobs are hung up. `tasks` lists what is running and
 `kill <id>` sends it SIGTERM (`kill -9 <id>`, `kill -KILL <id>`, or any
 signal by name or number; `kill -l` lists them); `cpus` shows which CPU runs what. The file commands (`ls`, `cat`, `echo`, `touch`, `rm`,
 `mkdir`, `rmdir`, `mv`, `cp`) are programs on the disk like any other, so they
@@ -809,9 +831,9 @@ so nobody can vouch for it: someone in the middle, or a lying DHCP
 server, can set the clock to any time after the system was built. There is no
 `fork`/`exec` (programs start other programs with `spawn`). Signals
 are a small set (no siginfo, no SA_RESTART, so a call interrupted by a
-handler returns EINTR, and sockets do not send SIGPIPE), and the shell
-has no job control yet: the kernel can stop, continue and report a job,
-but Ctrl+Z does not send SIGTSTP and there is no `fg` or `bg`. Only one CPU at a time runs in the kernel. The display is one
+handler returns EINTR, and sockets do not send SIGPIPE). Ctrl+Z does
+nothing while a program owns the display, since that program reads the
+keyboard itself. Only one CPU at a time runs in the kernel. The display is one
 1024x768 framebuffer that GRUB sets (or VGA text and mode 13h when it
 cannot); there is no mode setting after boot, and one program owns the
 graphics at a time. Windows in pleroma cannot be resized or minimised,
@@ -825,8 +847,12 @@ has the address it was given (RFC 5227). The e1000 is the only card it
 drives. `factor` stops at 2^64-1, where GNU's goes on to bigger numbers: a bigger one is refused with a message.
 
 The shell is POSIX shell without `trap`, `getopts`, `command`/`type`,
-`readonly`, aliases, `~` for the home directory, or job control (no
-Ctrl+Z, `fg` or `bg`). `export` marks a variable but there is no
+`readonly`, aliases or `~` for the home directory. Its job control is
+smaller than bash's: a stop ends the rest of the command line (with `a;
+b`, stopping `a` means `b` never runs), nothing says `Done` when a
+background job ends, it remembers 32 jobs and forgets the oldest, and
+`wait` with no arguments waits for a stopped job too, until Ctrl+C.
+`export` marks a variable but there is no
 environment for programs to read, and since there is no `fork` a
 subshell is a new copy of the shell, so one costs a program start.
 

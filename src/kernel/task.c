@@ -363,6 +363,7 @@ static int job_orphaned(int job) {
 // What a stopped task's parent hears, and what its waiters see.
 static void stop_changed(task_t* t, int report) {
     t->stop_report = report;
+    t->job_stop_report = report;
     task_wakeup(t);
     task_wakeup(&next_id);
     task_signal(t->parent, SIGCHLD);
@@ -539,6 +540,27 @@ int task_job_alive(int job) {
     return alive;
 }
 
+int task_job_running(int job) {
+    uint32_t f = irq_save();
+    int running = 0;
+    task_t* t = task_list_head;
+    do {
+        if (t->job == job && t->state != TASK_DEAD && t->state != TASK_STOPPED && !t->is_idle) running = 1;
+        t = t->next;
+    } while (t != task_list_head);
+    irq_restore(f);
+    return running;
+}
+
+int task_tty_stop(int sig) {
+    task_t* t = current;
+    sighandler_t h = t->sig_action[sig].handler;
+    if ((t->sig_blocked & SIGBIT(sig)) || h == SIG_IGN || (h == SIG_DFL && job_orphaned(t->job)))
+        return -EIO;
+    task_signal_job(t->job, sig);
+    return -EINTR;
+}
+
 void task_wait_job(int job) {
     uint32_t f = irq_save();
     while (task_job_alive(job) && !task_signalled(current)) task_block(&next_id);
@@ -575,8 +597,8 @@ static int job_report(int job, int flags, int* status) {
         if (t->job == job && t->state != TASK_DEAD && !t->is_idle) {
             alive = 1;
             if (t->state != TASK_STOPPED) running = 1;
-            else if (t->stop_report == WAITED_STOPPED) { stopped_new = 1; sig = t->stop_sig; }
-            if (t->stop_report == WAITED_CONTINUED) continued_new = 1;
+            else if (t->job_stop_report == WAITED_STOPPED) { stopped_new = 1; sig = t->stop_sig; }
+            if (t->job_stop_report == WAITED_CONTINUED) continued_new = 1;
         }
         t = t->next;
     } while (t != task_list_head);
@@ -602,7 +624,7 @@ static int job_report(int job, int flags, int* status) {
     // Taken: those reports are not given again.
     t = task_list_head;
     do {
-        if (t->job == job && t->stop_report == what) t->stop_report = 0;
+        if (t->job == job && t->job_stop_report == what) t->job_stop_report = 0;
         t = t->next;
     } while (t != task_list_head);
     return what;

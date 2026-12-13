@@ -473,7 +473,6 @@ int file_dup2(int oldfd, int newfd) {
 }
 
 static int terminal_read(struct tty* t, void* ubuf, uint32_t len) {
-    if (current->job != tty_foreground(t)) return -EIO;  // background job
     char buf[256];
     if (len > sizeof buf) len = sizeof buf;
     if (user_range_ok((uintptr_t)ubuf, len, 1)) return -EFAULT;

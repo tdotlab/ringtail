@@ -11,6 +11,7 @@
 #define KEY_CTRL_L 0x0C
 #define KEY_CTRL_BACKSLASH 0x1C  // the kill switch, even for raw programs
 #define KEY_CTRL_W 0x17  // what Ctrl+Backspace sends: delete a word
+#define KEY_CTRL_Z 0x1A  // stops the foreground job
 
 // Navigation and function keys travel through the queue as single
 // bytes from 0x80 up: the key in bits 2-6, the Shift and Ctrl
@@ -53,7 +54,9 @@ int tty_has_input(struct tty* t);
 // backspace, Ctrl+D at the start of a line for end of file; the line
 // keeps its '\n'. Raw mode (TTY_RAW): whatever bytes are available,
 // at least one, no echo. Returns bytes stored, 0 at end of file (or
-// once a pty has hung up), or -errno.
+// once a pty has hung up), or -errno. A job in the background is
+// stopped with SIGTTIN (task_tty_stop), or gets -EIO; so does a read of
+// a terminal that is not the task's own while another job has it.
 int tty_read(struct tty* t, char* buf, uint32_t len);
 
 // Output. tty_write may block (a pty whose master is slow to read) and
@@ -67,11 +70,14 @@ void tty_set_color(struct tty* t, uint8_t color);  // SYS_SET_COLOR
 int tty_size(struct tty* t, int* cols, int* rows);
 
 // Mode flags (TTY_RAW, TTY_NOSIG in ringtail/abi.h). Only the
-// foreground job may change them, and they go back to cooked
-// whenever the foreground changes.
+// foreground job may change them (a background job that tries is
+// stopped with SIGTTOU), and they go back to cooked whenever the
+// foreground changes, except for a stopped job given the terminal
+// again: it gets back the mode it had.
 int tty_set_mode(struct tty* t, int mode);
 
-// The foreground job receives input, Ctrl+C and Ctrl+backslash.
+// The foreground job receives input, Ctrl+C, Ctrl+Z and Ctrl+backslash.
+// A background job that reads its terminal is stopped with SIGTTIN.
 // tty_set_foreground is for the kernel (init, and a pty's first job);
 // it forgets any handovers. tty_handover is SYS_TTY_FG, with its rules
 // (abi.h). A pty is unowned while no live job has it: then a spawn

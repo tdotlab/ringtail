@@ -67,5 +67,16 @@ int shos_wait(int id, int* sig);
 // After a job started with SHJ_NEW_FG: waits for everything in it, and
 // takes the terminal back.
 void shos_job_done(int lead);
+// For job control, at the prompt: what job `lead` (started with
+// SHJ_NEW_FG or SHJ_NEW_BG) did since last asked. SHW_ENDED: none of its
+// tasks is alive. SHW_STOPPED: all of them are stopped, *sig by this
+// signal. SHW_CONTINUED: it was continued. With SHW_NOHANG, 0 if none
+// of that; without, it waits. -EINTR if a signal came first, -ESRCH if
+// the job is not known (any more).
+enum { SHW_ENDED = 1, SHW_STOPPED, SHW_CONTINUED };
+#define SHW_NOHANG 1
+int shos_job_wait(int lead, int flags, int* sig);
+// Gives the terminal to job `lead`, or takes it back (0).
+int shos_tty_fg(int lead);
 
 #endif

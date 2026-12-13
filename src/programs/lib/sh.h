@@ -56,5 +56,11 @@ int sh_exit_asked(int* status);
 extern volatile int sh_interrupted;
 // The core's own commands, for help and Tab.
 const sh_builtin_t* sh_core_builtins(int* n);
+// Job control, at the prompt. sh_jobs_notify, before a prompt: says
+// which jobs have stopped since, and forgets those that have ended.
+// sh_job_lead: the job a %spec names (%1, %%, %-, %text), its leader's
+// id with *stopped set; -1 having said why, with who first, if none.
+void sh_jobs_notify(void);
+int sh_job_lead(const char* who, const char* spec, int* stopped);
 
 #endif

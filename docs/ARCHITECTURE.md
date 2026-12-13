@@ -222,8 +222,14 @@ There is no `fork`.
 
 **A key press.** The keyboard interrupt (`drivers/keyboard.c`) turns the
 scancode into a key with `lib/keymap.c` and gives it to the console's tty
-(`drivers/tty.c`). The tty does the line editing and Ctrl+C/Ctrl+\, and
-wakes the foreground job's reader. While a program owns the display
+(`drivers/tty.c`). The tty does the line editing and Ctrl+C, Ctrl+\ and
+Ctrl+Z, and wakes the foreground job's reader. A job that is not the
+foreground one and reads the terminal or sets its mode is stopped there
+with SIGTTIN or SIGTTOU (`background()` in tty.c, `task_tty_stop` in
+task.c), before `file.c` sees the read; `terminal_read` itself no longer
+turns it away. When the shell takes the terminal back (`sys_tty_fg(0)`)
+from a job that stopped rather than ended, the tty keeps that job's mode
+in `kept[]` and puts it back when the job is given the terminal again. While a program owns the display
 (`gfx.c`), raw scancodes go to it through `sys_key_get` instead. Serial
 input (`serial.c`) feeds the same tty. In a terminal window, wterm writes
 the keys into a pty's master side, and the pty's tty treats them the
@@ -276,6 +282,7 @@ with `tk.c`. pleroma never waits on a client: a full queue drops events.
 | the filesystem | `fs/diskfs.c`, `fs/file.c` | `test_heap_diskfs`, then `fsck.fat` and mtools in `qemu_test.py` |
 | the disk driver | `drivers/ata.c` | `test_ata`, and the slow and failing disks in `qemu_test.py` |
 | terminals, ptys, line editing in the kernel | `drivers/tty.c`, `console.c`, `lib/vt.c` | `test_vt`, `ptytest`, `rawkeys`, `ansi` |
+| job control: Ctrl+Z, SIGTTIN/SIGTTOU, kept modes; `jobs`, `fg`, `bg`, `kill %job` | `drivers/tty.c` (`background`, `handover_locked`, `kept[]`), `task_tty_stop`/`task_job_running` in `task.c`; the job table in `programs/lib/shcore.c` (`jobs_update`, `job_spec`, `fg_wait`), `kill %` in `saklas.c` | the job-control block in `qemu_test.py`, `stoptest` |
 | the network below TCP, DHCP | `net/net.c`, `udp.c`, `dhcp.c`, `dhcpmsg.c` | `test_netmsg`, `tests/net_peer.py` |
 | TCP | `net/tcp.c` (engine), `tcpsock.c` (kernel side) | `test_tcp`, `tcptest` |
 | DNS, SNTP | `programs/lib/dns.c`, `dnsmsg.c`, `ntpmsg.c`, `programs/net/sntp.c` | `test_netmsg`, `tests/dns_server.py`, `tests/ntp_server.py` |
@@ -348,10 +355,9 @@ lists the rest.
   from the line register, since there is no AML to read `_PRT`. This is
   right on QEMU but not on every real board.
 - One disk, polled, FAT16. The e1000 is the only network card.
-- `spawn` instead of `fork`/`exec`. There is no environment for
-  programs, and job control stops at the kernel: tasks and jobs stop,
-  continue and are reported by `waitpid`, but the terminal and the shell
-  do not use it yet (`docs/FORK-AND-JOBS.md`).
+- `spawn` instead of `fork`/`exec`, and no environment for programs
+  (`docs/FORK-AND-JOBS.md`). Job control works without fork, because the
+  shell's jobs are spawned programs and copies of itself.
 - One program owns the display at a time. Under pleroma that program is
   pleroma.
 - Everything has been run under QEMU. Real hardware is untested.

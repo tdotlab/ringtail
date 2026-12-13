@@ -1,6 +1,6 @@
 // Pseudo-terminals: making one, a program on the slave reading lines
 // typed into the master (echo, backspace, end of file), raw mode and
-// its key sequences, Ctrl+C to the pty's foreground job, the size, what
+// its key sequences, Ctrl+C and Ctrl+Z to the pty's foreground job, the size, what
 // sys_print, sys_set_color and /dev/tty do on a pty, the foreground
 // rules for spawning onto one, end of file at the master once every
 // slave is closed, and the hangup when the master closes. The programs
@@ -158,6 +158,18 @@ int main(int argc, char** argv) {
     check(expect(m, "ready\n"), "a program waits");
     put(m, "\x03");
     check(sys_join(k) == EXIT_SIGNAL(SIGINT), "Ctrl+C at the master interrupts it, not this program");
+
+    // Ctrl+Z stops it, and this program, its parent, hears of the stop.
+    k = start_fg(s, "sleep");
+    check(expect(m, "ready\n"), "another waits");
+    put(m, "\x1a");
+    int st = -1, w = 0;
+    for (int tries = 0; tries < 40 && !w; tries++) {  // about two seconds, not forever
+        w = sys_waitpid(k, &st, WAIT_STOPPED | WAIT_NOHANG);
+        if (!w) sys_pollfd(0, 0, 50);
+    }
+    check(w == WAITED_STOPPED && st == SIGTSTP, "Ctrl+Z at the master stops it");
+    check(sys_kill(k, SIGKILL) == 0 && sys_join(k) == EXIT_SIGNAL(SIGKILL), "and it can be ended while stopped");
 
     // The size, sys_print, colours and /dev/tty.
     k = start_fg(s, "info");

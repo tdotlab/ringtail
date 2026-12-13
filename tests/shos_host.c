@@ -160,3 +160,12 @@ int shos_wait(int id, int* sig) {
 }
 
 void shos_job_done(int lead) { (void)lead; }
+// The host test has no job control: a job never stops, and counts as
+// ended (shos_wait is what waits for its tasks).
+int shos_job_wait(int lead, int flags, int* sig) {
+    (void)lead;
+    (void)flags;
+    *sig = 0;
+    return SHW_ENDED;
+}
+int shos_tty_fg(int lead) { (void)lead; return 0; }

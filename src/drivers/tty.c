@@ -50,6 +50,9 @@ struct tty {
     // terminal, the job that gave it, and that giver's mode.
     struct { int to, from, mode; } handover[HANDOVER_MAX];
     int handovers;
+    // The modes of jobs that lost the terminal while stopped, for when
+    // they are given it again.
+    struct { int job, mode; } kept[HANDOVER_MAX];
     mutex_t handover_lock;
 
     // A pty's own; the console has none of this.
@@ -81,6 +84,12 @@ static void input(struct tty* t, int c) {
         task_signal_job(t->fg_job, SIGINT);
         return;
     }
+    // Ctrl+Z sends SIGTSTP the same way, but not to a program that owns
+    // the display: stopped, it would leave the screen frozen.
+    if (t->fg_job && c == KEY_CTRL_Z && !(t->mode & TTY_NOSIG) && (t->pty || gfx_owner() < 0)) {
+        task_signal_job(t->fg_job, SIGTSTP);
+        return;
+    }
     if (t->fg_job && c == KEY_CTRL_BACKSLASH) {
         uint32_t now = timer_ticks();
         if (t->quit_job != t->fg_job || now - t->quit_tick > QUIT_TICKS) {
@@ -110,12 +119,22 @@ int tty_pending(struct tty* t) {
 
 int tty_has_input(struct tty* t) { return current->job == t->fg_job && tty_pending(t); }
 
+// A user task in a background job that uses its own terminal: the
+// SIGTTIN or SIGTTOU that stops it (task_tty_stop), or 0 if it is in
+// the foreground or the terminal is not its own.
+static int background(struct tty* t, int sig) {
+    if (!t->fg_job || current->job == t->fg_job || !current->user || tty_current() != t) return 0;
+    return task_tty_stop(sig);
+}
+
 // One key: blocks for it. -EINTR if the task is signalled, -EPIPE once
-// the pty has hung up.
+// the pty has hung up, and what background() says if its job loses the
+// terminal while it waits.
 static int getc_wait(struct tty* t) {
     uint32_t f = irq_save();
     int c;
     for (;;) {
+        if ((c = background(t, SIGTTIN)) != 0) break;
         if (t->head != t->tail) {
             c = t->queue[t->tail % QUEUE_SIZE];
             t->tail++;
@@ -247,8 +266,35 @@ static void switch_to_job(struct tty* t, int job, int new_mode, int cleanup) {
 void tty_set_foreground(struct tty* t, int job) {
     mutex_lock(&t->handover_lock);
     t->handovers = 0;
+    memset(t->kept, 0, sizeof t->kept);
     switch_to_job(t, job, 0, 1);
     mutex_unlock(&t->handover_lock);
+}
+
+// A stopped job's mode as it loses the terminal: kept in its own
+// entry, or a free one, or one whose job has ended, or else in place
+// of the first.
+static void keep_mode(struct tty* t, int job, int mode) {
+    int slot = -1;
+    for (int i = 0; i < HANDOVER_MAX && slot < 0; i++)
+        if (t->kept[i].job == job) slot = i;
+    for (int i = 0; i < HANDOVER_MAX && slot < 0; i++)
+        if (!t->kept[i].job || !task_job_alive(t->kept[i].job)) slot = i;
+    if (slot < 0) slot = 0;
+    t->kept[slot].job = job;
+    t->kept[slot].mode = mode;
+}
+
+// The mode a job is given the terminal in: cooked, or the one it had
+// when it lost it stopped.
+static int kept_mode(struct tty* t, int job) {
+    for (int i = 0; i < HANDOVER_MAX; i++) {
+        if (t->kept[i].job == job) {
+            t->kept[i].job = 0;
+            return t->kept[i].mode;
+        }
+    }
+    return 0;
 }
 
 static int handover_locked(struct tty* t, int job) {
@@ -263,16 +309,21 @@ static int handover_locked(struct tty* t, int job) {
         t->handover[t->handovers].from = me;
         t->handover[t->handovers].mode = t->mode;
         t->handovers++;
-        switch_to_job(t, job, 0, 0);
+        switch_to_job(t, job, kept_mode(t, job), 0);
         return 0;
     }
     // Taking it back: only by a job that gave it away, and only once
-    // everything it was passed on to since is gone.
+    // everything it was passed on to since has ended or stopped.
     if (job != me) return -EPERM;
     for (int i = t->handovers - 1; i >= 0; i--) {
         if (t->handover[i].from != me) continue;
         for (int k = i; k < t->handovers; k++)
-            if (task_job_alive(t->handover[k].to)) return -EBUSY;
+            if (task_job_running(t->handover[k].to)) return -EBUSY;
+        // Each stopped one had the mode the next was given the
+        // terminal from; the last, the terminal's.
+        for (int k = i; k < t->handovers; k++)
+            if (task_job_alive(t->handover[k].to))
+                keep_mode(t, t->handover[k].to, k + 1 < t->handovers ? t->handover[k + 1].mode : t->mode);
         int m = t->handover[i].mode;
         t->handovers = i;
         switch_to_job(t, me, m, 1);
@@ -294,6 +345,8 @@ int tty_unowned(struct tty* t) { return t->pty && !t->hung && (!t->fg_job || !ta
 
 int tty_set_mode(struct tty* t, int m) {
     if (m & ~(TTY_RAW | TTY_NOSIG)) return -EINVAL;
+    int bg = background(t, SIGTTOU);
+    if (bg == -EINTR) return bg;
     if (current->job != t->fg_job) return -EPERM;
     uint32_t f = irq_save();
     int old = t->mode;
@@ -412,6 +465,9 @@ static int cooked_read(struct tty* t, char* buf, uint32_t len) {
 
 int tty_read(struct tty* t, char* buf, uint32_t len) {
     if (len == 0) return 0;
+    int bg = background(t, SIGTTIN);
+    if (bg) return bg;
+    if (current->job != t->fg_job) return -EIO;  // not its own terminal
     int n = (t->mode & TTY_RAW) ? raw_read(t, buf, len) : cooked_read(t, buf, len);
     return n == -EPIPE ? 0 : n;  // hung up: end of file
 }
