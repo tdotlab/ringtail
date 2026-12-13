@@ -373,7 +373,8 @@ shared, which means the kernel or a daemon, and TTLs against a clock that
 **Job control.** SIGCHLD, SIGTSTP/SIGSTOP and SIGCONT, Ctrl+Z, and `fg`
 and `bg` in the shell. A stopped task is a new scheduler state, a stop has
 to reach the parent (SIGCHLD and a wait that sees it), and the terminal has
-to change hands when a job stops as well as when it ends.
+to change hands when a job stops as well as when it ends. The design, in
+phases with tests, is `docs/FORK-AND-JOBS.md`; it does not need fork.
 
 **Clock discipline and better time.** Several servers and a choice between
 them, slewing instead of stepping, NTS. Each is a trust and design call.
@@ -414,4 +415,5 @@ refuses screens under 640x480, so there is no desktop in VGA text mode
 
 **fork/exec**, **finer kernel locks**, **IPv6**, and **TLS session resumption**: each one
 reaches into the scheduler, memory, the syscall interface or the protocol
-state machine, where a quiet mistake costs days.
+state machine, where a quiet mistake costs days. fork/exec is planned in
+`docs/FORK-AND-JOBS.md`, after job control.
