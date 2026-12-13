@@ -262,9 +262,12 @@ int main(int argc, char** argv) {
     // Setting actions.
     sigaction_t old;
     sigaction_t a = { count, 0, 0, 0 };
-    check(sys_sigaction(0, &a, 0) == -EINVAL && sys_sigaction(NSIG, &a, 0) == -EINVAL, "signals are 1 to 15");
+    check(sys_sigaction(0, &a, 0) == -EINVAL && sys_sigaction(NSIG, &a, 0) == -EINVAL, "signals are 1 to 31");
+    check(sys_sigaction(16, &a, 0) == -EINVAL && sys_sigaction(23, &a, 0) == -EINVAL, "and the numbers with no signal are refused");
     check(sys_sigaction(SIGKILL, &a, 0) == -EINVAL && sys_sigaction(SIGKILL, 0, &old) == 0 && old.handler == SIG_DFL,
           "SIGKILL's action can be read but not set");
+    check(sys_sigaction(SIGSTOP, &a, 0) == -EINVAL && sys_sigaction(SIGSTOP, 0, &old) == 0 && old.handler == SIG_DFL,
+          "nor SIGSTOP's");
     sigaction_t bad = { (sighandler_t)0xFFFFFFFF80100000ull, 0, 0, 0 };
     check(sys_sigaction(SIGUSR1, &bad, 0) == -EFAULT, "a handler in the kernel is refused");
     sigaction_t badflags = { count, 0, 0x100, 0 };
@@ -280,7 +283,8 @@ int main(int argc, char** argv) {
 
     // Sending.
     check(sys_kill(sys_getpid(), 0) == 0 && sys_kill(30000, 0) == -ESRCH, "signal 0 only checks the task is there");
-    check(sys_kill(sys_getpid(), 16) == -EINVAL && sys_kill(sys_getpid(), -1) == -EINVAL, "a signal past 15 is refused");
+    check(sys_kill(sys_getpid(), 16) == -EINVAL && sys_kill(sys_getpid(), NSIG) == -EINVAL && sys_kill(sys_getpid(), -1) == -EINVAL,
+          "a signal that does not exist is refused");
     check(sys_kill(1, SIGUSR1) == -EPERM, "kernel tasks get none");
 
     // Blocking and unblocking.

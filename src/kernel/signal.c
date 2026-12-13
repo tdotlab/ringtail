@@ -13,8 +13,8 @@
 #include "signal.h"
 #include "ringtail/abi.h"
 
-#define UNBLOCKABLE SIGBIT(SIGKILL)
-#define ALL_SIGNALS ((SIGBIT(NSIG) - 1) & ~1u)
+#define UNBLOCKABLE SIG_UNCATCHABLE
+#define ALL_SIGNALS SIG_ALL
 
 static void clear_pending(uint32_t bits) {
     __atomic_fetch_and(&current->sig_pending, ~bits, __ATOMIC_SEQ_CST);
@@ -49,23 +49,39 @@ static int push(regs_t* r, int sig) {
     return 1;
 }
 
-void signal_deliver(regs_t* r) {
+int signal_deliver(regs_t* r) {
+    int handled = 0;
     for (;;) {
+        // Picked and cleared with interrupts off: a SIGCONT sent from an
+        // interrupt handler in between would otherwise not see the stop
+        // it is meant to cancel.
+        uint32_t f = irq_save();
         uint32_t ready = current->sig_pending & ~current->sig_blocked;
-        if (!ready) return;
+        if (!ready) {
+            irq_restore(f);
+            return handled;
+        }
         int sig = __builtin_ctz(ready);
         clear_pending(SIGBIT(sig));
-        sighandler_t h = sig == SIGKILL ? SIG_DFL : current->sig_action[sig].handler;
+        sighandler_t h = SIGBIT(sig) & SIG_UNCATCHABLE ? SIG_DFL : current->sig_action[sig].handler;
+        if (h == SIG_DFL && (SIGBIT(sig) & SIG_STOPS)) {
+            task_stop(sig);  // back once continued, or killed
+            irq_restore(f);
+            continue;
+        }
+        irq_restore(f);
         if (h == SIG_IGN) continue;  // ignored after it was sent
         if (h == SIG_DFL) {
-            const char* f = fault_name(sig);
-            if (f) kprintf_color(COLOR_ERROR, "%s: %s sent by kill - task killed\n", current->name, f);
+            if (SIGBIT(sig) & SIG_DFL_IGNORED) continue;  // its handler went after it was sent
+            const char* fs = fault_name(sig);
+            if (fs) kprintf_color(COLOR_ERROR, "%s: %s sent by kill - task killed\n", current->name, fs);
             signal_exit(sig);
         }
         if (!push(r, sig)) {
             kprintf_color(COLOR_ERROR, "%s: no room on the stack for a signal handler - task killed\n", current->name);
             signal_exit(SIGSEGV);
         }
+        handled = SIGNAL_HANDLED;
         // The handler's frame is in place; one for any other signal
         // still ready goes on top, so that one's handler runs first.
     }
@@ -93,10 +109,10 @@ static int user_code(uintptr_t a) { return a >= USER_BASE && a < USER_TOP; }
 
 long sys_sigaction(uintptr_t usig, uintptr_t uact, uintptr_t uold) {
     int sig = (int)usig;
-    if (sig <= 0 || sig >= NSIG) return -EINVAL;
+    if (sig <= 0 || !SIG_EXISTS(sig)) return -EINVAL;
     sigaction_t act = { 0 };
     if (uact) {
-        if (sig == SIGKILL) return -EINVAL;
+        if (SIGBIT(sig) & SIG_UNCATCHABLE) return -EINVAL;
         if (copy_from_user(&act, (const void*)uact, sizeof act)) return -EFAULT;
         // A handler the kernel jumps to must be in the user half (an
         // address past it would fault on the way out, in ring 0).
@@ -108,7 +124,9 @@ long sys_sigaction(uintptr_t usig, uintptr_t uact, uintptr_t uold) {
     if (uold && copy_to_user((void*)uold, &current->sig_action[sig], sizeof(sigaction_t))) return -EFAULT;
     if (uact) {
         current->sig_action[sig] = act;
-        if (act.handler == SIG_IGN) clear_pending(SIGBIT(sig));  // one waiting is dropped too
+        // One waiting is dropped too, if the new action ignores it.
+        if (act.handler == SIG_IGN || (act.handler == SIG_DFL && (SIGBIT(sig) & SIG_DFL_IGNORED)))
+            clear_pending(SIGBIT(sig));
     }
     return 0;
 }

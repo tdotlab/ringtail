@@ -24,6 +24,7 @@
 #include "tty.h"
 #include "drivers.h"
 #include "interrupt.h"
+#include "signal.h"
 #include "ringtail/abi.h"
 
 static task_t* task_list_head;  // the boot CPU's idle task
@@ -42,6 +43,7 @@ const char* task_state_name(task_state_t s) {
         case TASK_SLEEPING: return "sleeping";
         case TASK_BLOCKED: return "blocked";
         case TASK_DEAD: return "dead";
+        case TASK_STOPPED: return "stopped";
     }
     return "?";
 }
@@ -317,6 +319,8 @@ void task_release(int id) {
     irq_restore(f);
 }
 
+static void orphan_jobs(int id);
+
 void task_exit(int status) {
     task_t* t = current;
     if (t->is_idle) panic("idle task exited");
@@ -331,31 +335,115 @@ void task_exit(int status) {
     t->state = TASK_DEAD;
     task_wakeup(t);           // joiners
     task_wakeup(&next_id);    // job waiters
+    task_signal(t->parent, SIGCHLD);
+    orphan_jobs(t->id);
     schedule();
     panic("dead task %d was scheduled", t->id);
 }
 
+// The task that started a job (its leader's parent), or -1 if that is
+// no longer known.
+static int job_parent(int job) {
+    task_t* l = task_find(job);
+    if (l) return l->job == job ? l->parent : -1;
+    for (int i = 0; i < EXITED_CACHE; i++)
+        if (exited[i].id == job) return exited[i].job == job ? exited[i].parent : -1;
+    return -1;
+}
+
+// Nobody is left who would continue the job: the task that started it
+// has ended.
+static int job_orphaned(int job) {
+    int p = job_parent(job);
+    if (p < 0) return 0;
+    task_t* t = task_find(p);
+    return !t || t->state == TASK_DEAD;
+}
+
+// What a stopped task's parent hears, and what its waiters see.
+static void stop_changed(task_t* t, int report) {
+    t->stop_report = report;
+    task_wakeup(t);
+    task_wakeup(&next_id);
+    task_signal(t->parent, SIGCHLD);
+}
+
+void task_stop(int sig) {
+    task_t* t = current;
+    if (t->sig_pending & SIGBIT(SIGKILL)) return;  // on its way out
+    t->stop_sig = sig;
+    t->state = TASK_STOPPED;
+    stop_changed(t, WAITED_STOPPED);
+    schedule();  // back when continued or killed
+}
+
+// With interrupts off. The stop signals and SIGCONT cancel each other
+// out, and SIGCONT acts on a stopped task even if it ignores the
+// signal itself.
+static void send(task_t* t, int sig) {
+    uint32_t bit = SIGBIT(sig);
+    // A kernel task neither stops nor continues.
+    if (!t->user && (bit & (SIG_STOPS | SIGBIT(SIGCONT)))) return;
+    if (bit & SIG_STOPS) {
+        __atomic_fetch_and(&t->sig_pending, ~SIGBIT(SIGCONT), __ATOMIC_SEQ_CST);
+    } else if (sig == SIGCONT) {
+        __atomic_fetch_and(&t->sig_pending, ~SIG_STOPS, __ATOMIC_SEQ_CST);
+        if (t->state == TASK_STOPPED) {
+            t->state = TASK_READY;
+            stop_changed(t, WAITED_CONTINUED);
+            smp_kick_idle();
+        }
+    }
+    sighandler_t h = bit & SIG_UNCATCHABLE ? SIG_DFL : t->sig_action[sig].handler;
+    if (h == SIG_IGN || (h == SIG_DFL && (bit & SIG_DFL_IGNORED))) return;
+    // A job nobody can continue is not stopped from the terminal, as
+    // on Unix; SIGSTOP still stops it.
+    if (h == SIG_DFL && (bit & SIG_STOPS) && sig != SIGSTOP && job_orphaned(t->job)) return;
+    // The target may be running on another CPU: the bit goes in
+    // atomically, and it looks at its mask only on its own way out.
+    __atomic_fetch_or(&t->sig_pending, bit, __ATOMIC_SEQ_CST);
+    if (t->state == TASK_STOPPED) {
+        // The rest wait for SIGCONT.
+        if (sig == SIGKILL) {
+            t->state = TASK_READY;
+            smp_kick_idle();
+        }
+        return;
+    }
+    if (!(t->sig_blocked & bit)) {
+        if (t->state == TASK_BLOCKED || t->state == TASK_SLEEPING) {
+            t->state = TASK_READY;
+            smp_kick_idle();
+        }
+        need_resched = 1;
+    }
+}
+
 int task_signal(int id, int sig) {
-    if (sig < 0 || sig >= NSIG) return -EINVAL;
+    if (sig && !SIG_EXISTS(sig)) return -EINVAL;
     uint32_t f = irq_save();
     task_t* t = task_find(id);
     int r = 0;
     if (!t || t->state == TASK_DEAD) r = -ESRCH;
     else if (t->is_idle) r = -EPERM;
-    else if (sig && (sig == SIGKILL || t->sig_action[sig].handler != SIG_IGN)) {
-        // The target may be running on another CPU: the bit goes in
-        // atomically, and it looks at its mask only on its own way out.
-        __atomic_fetch_or(&t->sig_pending, SIGBIT(sig), __ATOMIC_SEQ_CST);
-        if (!(t->sig_blocked & SIGBIT(sig))) {
-            if (t->state == TASK_BLOCKED || t->state == TASK_SLEEPING) {
-                t->state = TASK_READY;
-                smp_kick_idle();
-            }
-            need_resched = 1;
-        }
-    }
+    else if (sig) send(t, sig);
     irq_restore(f);
     return r;
+}
+
+// A task that ends leaves every job it started that has a stopped task
+// with nobody to continue it: each gets SIGHUP, then SIGCONT, so its
+// tasks end unless they catch or ignore the hangup.
+static void orphan_jobs(int id) {
+    task_t* t = task_list_head;
+    do {
+        if (t->state == TASK_STOPPED && job_parent(t->job) == id) {
+            int job = t->job;
+            task_signal_job(job, SIGHUP);
+            task_signal_job(job, SIGCONT);  // so no task of it is stopped any more
+        }
+        t = t->next;
+    } while (t != task_list_head);
 }
 
 int task_signal_user(int id, int sig) {
@@ -385,7 +473,7 @@ int task_job_mine(int job) {
 // command's children, which killing the leader alone would leave
 // running.
 int task_signal_job_user(int job, int sig) {
-    if (sig < 0 || sig >= NSIG) return -EINVAL;
+    if (sig && !SIG_EXISTS(sig)) return -EINVAL;
     if (job <= 0) return -ESRCH;
     uint32_t f = irq_save();
     int found = 0;
@@ -455,6 +543,102 @@ void task_wait_job(int job) {
     uint32_t f = irq_save();
     while (task_job_alive(job) && !task_signalled(current)) task_block(&next_id);
     irq_restore(f);
+}
+
+// What there is to report about one task, for task_wait: a WAITED_*,
+// or 0. A report of a stop or a continue is taken.
+static int task_report(task_t* t, int flags, int* status) {
+    if (t->state == TASK_DEAD) {
+        *status = t->exit_status;
+        return WAITED_EXITED;
+    }
+    if (t->stop_report == WAITED_STOPPED && t->state == TASK_STOPPED && (flags & WAIT_STOPPED)) {
+        t->stop_report = 0;
+        *status = t->stop_sig;
+        return WAITED_STOPPED;
+    }
+    if (t->stop_report == WAITED_CONTINUED && (flags & WAIT_CONTINUED)) {
+        t->stop_report = 0;
+        *status = SIGCONT;
+        return WAITED_CONTINUED;
+    }
+    return 0;
+}
+
+// The same for a job: ended when no task of it is alive (the status is
+// its leader's, or 0 if that is no longer known), stopped when every
+// live one is stopped and one of them has not been reported yet.
+static int job_report(int job, int flags, int* status) {
+    int alive = 0, running = 0, stopped_new = 0, continued_new = 0, sig = 0;
+    task_t* t = task_list_head;
+    do {
+        if (t->job == job && t->state != TASK_DEAD && !t->is_idle) {
+            alive = 1;
+            if (t->state != TASK_STOPPED) running = 1;
+            else if (t->stop_report == WAITED_STOPPED) { stopped_new = 1; sig = t->stop_sig; }
+            if (t->stop_report == WAITED_CONTINUED) continued_new = 1;
+        }
+        t = t->next;
+    } while (t != task_list_head);
+    int what = 0;
+    if (!alive) {
+        what = WAITED_EXITED;
+        *status = 0;
+        task_t* l = task_find(job);
+        if (l && l->job == job) *status = l->exit_status;
+        for (int i = 0; !l && i < EXITED_CACHE; i++)
+            if (exited[i].id == job) *status = exited[i].status;
+        return what;
+    }
+    if (!running && stopped_new && (flags & WAIT_STOPPED)) {
+        what = WAITED_STOPPED;
+        *status = sig;
+    } else if (continued_new && (flags & WAIT_CONTINUED)) {
+        what = WAITED_CONTINUED;
+        *status = SIGCONT;
+    } else {
+        return 0;
+    }
+    // Taken: those reports are not given again.
+    t = task_list_head;
+    do {
+        if (t->job == job && t->stop_report == what) t->stop_report = 0;
+        t = t->next;
+    } while (t != task_list_head);
+    return what;
+}
+
+int task_wait(int id, int flags, int* status) {
+    if (flags & ~(WAIT_NOHANG | WAIT_STOPPED | WAIT_CONTINUED)) return -EINVAL;
+    if (id == 0) return -EINVAL;
+    uint32_t f = irq_save();
+    int r = -ESRCH;
+    task_t* t = 0;
+    if (id > 0) {
+        t = task_find(id);
+        for (int i = 0; !t && i < EXITED_CACHE; i++)
+            if (exited[i].id == id) {
+                *status = exited[i].status;
+                r = WAITED_EXITED;
+            }
+        if (!t || t == current || t->is_idle) {
+            irq_restore(f);
+            return r;
+        }
+        t->joiners++;  // keeps it from being reaped while this waits
+    } else if (id == (int)0x80000000u || !task_job_mine(-id)) {
+        irq_restore(f);
+        return r;
+    }
+    for (;;) {
+        r = t ? task_report(t, flags, status) : job_report(-id, flags, status);
+        if (r || (flags & WAIT_NOHANG)) break;
+        if (task_signalled(current)) { r = -EINTR; break; }
+        task_block(t ? (void*)t : (void*)&next_id);
+    }
+    if (t) t->joiners--;
+    irq_restore(f);
+    return r;
 }
 
 void task_format(sbuf_t* sb) {

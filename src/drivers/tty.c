@@ -506,5 +506,6 @@ void pty_master_close(struct tty* t) {
     task_wakeup(&input_chan);
     out_changed(t);
     task_signal_tty(t, SIGHUP);
+    task_signal_tty(t, SIGCONT);  // a stopped one would never see the hangup
     tty_unref(t);
 }

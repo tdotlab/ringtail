@@ -375,6 +375,8 @@ and `bg` in the shell. A stopped task is a new scheduler state, a stop has
 to reach the parent (SIGCHLD and a wait that sees it), and the terminal has
 to change hands when a job stops as well as when it ends. The design, in
 phases with tests, is `docs/FORK-AND-JOBS.md`; it does not need fork.
+Phases 1 and 2 are done (the signals, stopped tasks, restarted calls,
+`waitpid`); the terminal (Ctrl+Z, SIGTTIN/SIGTTOU) and the shell are not.
 
 **Clock discipline and better time.** Several servers and a choice between
 them, slewing instead of stepping, NTS. Each is a trust and design call.

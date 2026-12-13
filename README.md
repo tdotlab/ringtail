@@ -177,7 +177,8 @@ crash. It covers bad pointers handed to syscalls, every register
 after a `syscall` and an `int 0x80` (with NMIs arriving meanwhile, from
 the QEMU monitor), stack growth and
 overflow, malloc, signals (`sigtest`: handlers, masks, nesting, faults caught
-and not, and every register around an asynchronous one), Ctrl+C on foreground jobs, background jobs, raw
+and not, and every register around an asynchronous one; `stoptest`: stop,
+continue, `waitpid`, restarted calls and orphaned jobs), Ctrl+C on foreground jobs, background jobs, raw
 terminal mode, ANSI output (read back from the console's character grid through
 the QEMU monitor), an editing session in Octavo, file and directory commands,
 the timer rate (against the host's clock), the network card's
@@ -321,24 +322,42 @@ Octavo, `more` and `gauge` use the whole screen. Opening `/dev/tty` (`DEV_TTY`) 
 keys or write-only for output, whatever standard input and output are
 redirected to; that is how `more` can wait for a key at the end of a pipe.
 
-Signals: 15 of them, numbered as on Linux (SIGINT 2, SIGKILL 9, SIGTERM 15
-and so on), sent with `kill`, by the terminal, by a pipe with no reader
-or by a fault. The system call takes a negative id for a whole job, as
-`kill(-pgid)` does on Unix, which stops a command together with whatever
-it started (the shell's `kill` still takes one task). Each one's default ends the program, whose exit status then
-says which signal it was. `sigaction` sets a handler or ignores one
-(SIGKILL can be neither), with a mask of signals to hold off while the
-handler runs and the flags SA_RESETHAND and SA_NODEFER; `sigmask` blocks
-and unblocks. A signal is acted on as the task goes back to user mode, so
-never in the middle of a kernel operation. A handler runs on the
+Signals: numbered as on Linux from 1 to 31 (SIGINT 2, SIGKILL 9, SIGTERM 15,
+SIGCHLD 17, SIGCONT 18, SIGSTOP 19, SIGTSTP 20 and so on; the numbers with
+no signal behind them, such as 16 and 23, are refused), sent with `kill`,
+by the terminal, by a pipe with no reader or by a fault. The system call
+takes a negative id for a whole job, as `kill(-pgid)` does on Unix, which
+reaches a command together with whatever it started (the shell's `kill`
+still takes one task). Most signals end the program by default, and its
+exit status then says which signal it was. SIGSTOP, SIGTSTP, SIGTTIN and
+SIGTTOU stop it instead, until a SIGCONT; SIGCHLD, SIGWINCH and SIGCONT
+do nothing by default, and such a signal is dropped when it is sent, even
+if it is blocked. A stopped task holds its other signals until it goes
+on, except SIGKILL, which ends it where it stands. A task's parent gets
+SIGCHLD when it stops, goes on or ends, and `waitpid` (one task, or a
+whole job with a negative id) reports each stop and each continue once,
+as well as the end, and can return at once rather than wait. When a task
+ends, each job it started that has a stopped member gets SIGHUP and then
+SIGCONT, since nobody is left to wake it; and a job like that, whose
+starter is gone, ignores SIGTSTP, SIGTTIN and SIGTTOU at their default
+(SIGSTOP still stops it). `sigaction` sets a handler or ignores one
+(SIGKILL and SIGSTOP can be neither), with a mask of signals to hold off
+while the handler runs and the flags SA_RESETHAND and SA_NODEFER;
+`sigmask` blocks and unblocks (but not those two). A signal is acted on
+as the task goes back to user mode, so never in the middle of a kernel
+operation. A handler runs on the
 program's own stack, below the red zone, with every register and the
 FPU and SSE state saved in a frame there; returning from it makes the
 `sigreturn` call, which puts them back, taking from the frame only what a
 program could have set for itself. A wait (sleep, a read from the
-keyboard or a pipe, a socket) ends with EINTR when a signal arrives that
-is not blocked. Programs start with every signal at its default, whatever
-their parent did. At the prompt the shell ignores SIGQUIT and SIGPIPE and
-catches SIGINT, which stops a loop it is running itself.
+keyboard or a pipe, a socket) ends with EINTR when a handler runs for a
+signal that arrives meanwhile. A signal that runs no handler (one that is
+ignored, or a stop and a continue) restarts the call instead, so a
+stopped and continued `read` simply goes on waiting; a restarted sleep
+or timed wait starts its whole time over. Programs start with every
+signal at its default, whatever their parent did. At the prompt the
+shell ignores SIGQUIT and SIGPIPE and catches SIGINT, which stops a loop
+it is running itself.
 
 System calls: the `syscall` instruction, with the number in rax,
 arguments in rdi, rsi and rdx (where a C call puts them), and the result
@@ -789,8 +808,10 @@ the shell starts. `sntp` takes one answer from one server, with no NTS,
 so nobody can vouch for it: someone in the middle, or a lying DHCP
 server, can set the clock to any time after the system was built. There is no
 `fork`/`exec` (programs start other programs with `spawn`). Signals
-are a small set (no siginfo, no SA_RESTART, so an interrupted call returns
-EINTR, no job control or SIGCHLD, and sockets do not send SIGPIPE). Only one CPU at a time runs in the kernel. The display is one
+are a small set (no siginfo, no SA_RESTART, so a call interrupted by a
+handler returns EINTR, and sockets do not send SIGPIPE), and the shell
+has no job control yet: the kernel can stop, continue and report a job,
+but Ctrl+Z does not send SIGTSTP and there is no `fg` or `bg`. Only one CPU at a time runs in the kernel. The display is one
 1024x768 framebuffer that GRUB sets (or VGA text and mode 13h when it
 cannot); there is no mode setting after boot, and one program owns the
 graphics at a time. Windows in pleroma cannot be resized or minimised,

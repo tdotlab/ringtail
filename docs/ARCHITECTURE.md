@@ -146,7 +146,9 @@ syscall.c         table[rax](rdi, rsi, rdx) → sys_open, sys_spawn, ...
                   user pointers go through usermem.c; errors are -errno
 subsystem         file.c / diskfs.c / net / tty / task.c ... may block
 interrupt.c       on the way out: schedule() if needed, deliver pending
-                  signals (signal.c, frame built by arch sigframe.c), unlock
+                  signals (signal.c, frame built by arch sigframe.c; a stop
+                  waits there in task_stop), restart a call that a signal
+                  cut short if no handler ran, unlock
 isr.asm           sysret (canonical user address) or iretq
 ```
 
@@ -269,7 +271,7 @@ with `tk.c`. pleroma never waits on a client: a full queue drops events.
 | interrupts, APIC routing | `kernel/interrupt.c`, `drivers/apic.c`, `acpi.c` | `qemu_test.py`, and reading against the MADT and datasheet (TODO.md) |
 | scheduling, waiting, joining | `kernel/task.c`, `include/task.h` | `qemu_test.py` (`spin`, `waitdemo`, `cpus`) |
 | a system call | `kernel/syscall.c`, `ringtail/abi.h`, `programs/lib/ulib.*` | a program in `tests/programs`, `fuzz.c` |
-| signals | `kernel/signal.c`, `arch/x86_64/sigframe.c`; a whole job: `task_signal_job_user` in `task.c` | `sigtest`, `sysregs`, `killjob` |
+| signals | `kernel/signal.c`, `arch/x86_64/sigframe.c`; sending, stop and continue, orphaned jobs and `waitpid`: `send`, `task_stop`, `orphan_jobs`, `task_wait` in `task.c`; the restart in `interrupt_dispatch` | `sigtest`, `stoptest`, `sysregs`, `killjob` |
 | program loading | `kernel/loader.c`, `programs/user.ld`, `crt0.c` | `qemu_test.py` (`badptr`, `bss`, `stack`, `crash`) |
 | the filesystem | `fs/diskfs.c`, `fs/file.c` | `test_heap_diskfs`, then `fsck.fat` and mtools in `qemu_test.py` |
 | the disk driver | `drivers/ata.c` | `test_ata`, and the slow and failing disks in `qemu_test.py` |
@@ -346,8 +348,10 @@ lists the rest.
   from the line register, since there is no AML to read `_PRT`. This is
   right on QEMU but not on every real board.
 - One disk, polled, FAT16. The e1000 is the only network card.
-- `spawn` instead of `fork`/`exec`. There is no job control and no
-  environment for programs.
+- `spawn` instead of `fork`/`exec`. There is no environment for
+  programs, and job control stops at the kernel: tasks and jobs stop,
+  continue and are reported by `waitpid`, but the terminal and the shell
+  do not use it yet (`docs/FORK-AND-JOBS.md`).
 - One program owns the display at a time. Under pleroma that program is
   pleroma.
 - Everything has been run under QEMU. Real hardware is untested.

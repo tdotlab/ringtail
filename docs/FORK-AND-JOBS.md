@@ -1,10 +1,11 @@
 # Plan: job control, then fork and exec
 
 A design for two items in `TODO.md` ("Job control" under "Keep for Opus
-on high", and "fork/exec" at the end). Nothing here is built yet. It was
-written against `ed641ba` and checked against the code then; read the
-files it names again before starting a phase, since line-level details
-drift.
+on high", and "fork/exec" at the end). Phases 1 and 2 are built, as
+described below where they differ from the first draft; the rest is not.
+It was written against `ed641ba` and checked against the code then; read
+the files it names again before starting a phase, since line-level details
+drift. "What there is now" describes the code before phase 1.
 
 ## Order, and why
 
@@ -83,8 +84,11 @@ USR1 USR2 PIPE ALRM TERM QUIT ILL TRAP ABRT BUS FPE SEGV, as now), ignore
 SIGKILL, cannot be caught, blocked or ignored.
 
 A signal whose action is ignore (SIG_IGN, or a default of ignore) is
-dropped in `task_signal` when it is sent, as Linux does, so it never
-wakes a blocked task or interrupts a call.
+dropped in `task_signal` when it is sent, so it never wakes a blocked task
+or interrupts a call. Unlike Linux, it is dropped even when blocked (Linux
+keeps a blocked one pending in case a handler is set before it is
+unblocked); nothing here needs that, and the rule is simpler. Setting an
+action of ignore clears that signal if it is pending.
 
 The parent gets SIGCHLD when a child ends (and, after phase 2, stops or
 continues). It is ignored by default, so nothing changes for programs
@@ -116,18 +120,21 @@ A stop must not cost the program its system call. A program stopped in
 task stops on the way out; without more, `cat` resumed with `fg` would
 see EINTR and quit. So when a call was interrupted and no handler ran
 (the signal stopped the task or was ignored), the call is restarted, as
-Linux does whatever SA_RESTART says: the syscall entry keeps the number
-(`current->sys_nr`, since `rax` is overwritten by the result), and
-`signal_deliver` puts it back in `rax` and moves `rip` back 2 bytes
-(`syscall` and `int 0x80` are both 2). A rewound frame no longer has
+Linux does whatever SA_RESTART says: `interrupt_dispatch` keeps the number
+in a local (`rax` is overwritten by the result), `signal_deliver` says
+whether a handler ran, and if none did and the call returned `-EINTR`,
+`arch_syscall_restart` puts the number back in `rax` and moves `rip` back
+2 bytes (`syscall` and `int 0x80` are both 2). A rewound frame no longer has
 `rcx == rip`, so it leaves by `iretq`, which is correct. A restarted
 `sleep` sleeps its whole time again; acceptable until it takes a
 deadline. Full SA_RESTART later uses the same mechanism.
 
-A wait that sees stops. A new call, `SYS_WAIT(id, flags, wait_info_t*)`:
-`id > 0` is one task, `id < 0` a job; flags `WAIT_NOHANG`, `WAIT_STOPPED`
-and `WAIT_CONTINUED`; the result says which of exited, killed, stopped or
-continued, with the status or signal. A task's stop or continue is
+A wait that sees stops. A new call, `SYS_WAITPID(id, int* status,
+flags)` (74; `SYS_WAITPID` was taken): `id > 0` is one task, `id < 0` a job;
+flags `WAIT_NOHANG`, `WAIT_STOPPED` and `WAIT_CONTINUED`; the result is
+`WAITED_EXITED`, `WAITED_STOPPED` or `WAITED_CONTINUED` (0 for nothing yet
+with `WAIT_NOHANG`), with the exit status, the stop signal or SIGCONT in
+`*status`. A kill is an exit whose status is `EXIT_SIGNAL(sig)`. A task's stop or continue is
 reported once (a flag on the task, cleared by the report). A job counts
 as stopped when every live member is stopped and at least one stop is
 unreported; reporting it clears all of them. Ended tasks come from the
@@ -140,10 +147,12 @@ Orphaned stopped jobs. If the shell ends while a job of its is stopped,
 nothing would ever continue it. POSIX's rule, cut to what Ringtail has:
 when a task ends, every job whose leader it started that has a stopped
 member gets SIGHUP and then SIGCONT. A pty hangup does the same for the
-jobs it signals.
+jobs it signals. And as on Unix, a job whose starter has ended ignores
+SIGTSTP, SIGTTIN and SIGTTOU at their default, since nobody would continue
+it; SIGSTOP still stops it.
 
 Tests: a QEMU program (`stoptest`) that stops and continues a child and
-checks `SYS_WAIT` sees each once; SIGKILL to a stopped task; a read on a
+checks `SYS_WAITPID` sees each once; SIGKILL to a stopped task; a read on a
 pipe stopped and continued finishes with the right data and no EINTR; a
 parent that ends with a stopped child leaves no task behind (the memory
 check at the end of the suite catches leaks).
@@ -165,7 +174,7 @@ changes behaviour: today a background job can take keystrokes meant for
 the shell, and after this it stops instead.
 
 Handing the terminal back on a stop. The kernel does not move the
-terminal by itself; the shell, told by `SYS_WAIT` that its foreground job
+terminal by itself; the shell, told by `SYS_WAITPID` that its foreground job
 stopped, takes it back with `SYS_TTY_FG(0)`, as it does when a job ends
 (`shos_job_done`). `handover_locked` then has to accept a stopped job
 where it now insists on a dead one. It also remembers that job's mode (a
@@ -185,7 +194,7 @@ All in `shcore.c` (and `shos.c`), interactive shells only.
 A job table: the existing `MAX_BG` slots become entries with the job id,
 the command text, and Running, Stopped or Done. A foreground job that
 stops goes in the table with `[n]+ Stopped  cmd`, and the shell takes the
-terminal back. Before each prompt the shell asks `SYS_WAIT` with
+terminal back. Before each prompt the shell asks `SYS_WAITPID` with
 `WAIT_NOHANG | WAIT_STOPPED` about each job and prints what changed. No
 SIGCHLD handler is needed for that.
 
@@ -322,7 +331,7 @@ unwritable and returns EFAULT. Both have to break the copy first, or
 | Phase | Claude | Codex |
 |---|---|---|
 | 1. Signal groundwork | Opus medium | Sol medium |
-| 2. Stopped tasks, restart, `SYS_WAIT` | Opus high | Sol high |
+| 2. Stopped tasks, restart, `SYS_WAITPID` | Opus high | Sol high |
 | 3. The terminal | Opus high | Sol high |
 | 4. Job control in the shell | Opus high (Sonnet high can, with this plan) | Sol high |
 | 5. fork | Opus high | Sol high |

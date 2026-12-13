@@ -80,6 +80,9 @@ static inline int sys_dup2(int oldfd, int newfd) { return SC2(SYS_DUP2, oldfd, n
 static inline int sys_tty_mode(int mode) { return SC1(SYS_TTY_MODE, mode); }
 static inline int sys_save(const char* path, const void* buf, uint32_t len) { return SC3(SYS_SAVE, path, buf, len); }
 static inline int sys_join(int id) { return SC1(SYS_JOIN, id); }
+// Wait for a task, or a job (-job), to end, stop or continue (abi.h):
+// a WAITED_*, 0 for WAIT_NOHANG with nothing yet, or -errno.
+static inline int sys_waitpid(int id, int* status, int flags) { return SC3(SYS_WAITPID, id, status, flags); }
 static inline int sys_getpid(void) { return SC0(SYS_GETPID); }
 static inline uint32_t sys_ticks(void) { return (uint32_t)SC0(SYS_TICKS); }
 

@@ -29,4 +29,13 @@ static inline uintptr_t regs_fp(const regs_t* r) { return r->rbp; }
 #define SYSCALL_ARG2(r) ((r)->rdx)
 #define SYSCALL_RET(r)  ((r)->rax)
 
+// Make the frame run its system call again: the number back in rax,
+// and back over the syscall instruction (or int 0x80), two bytes
+// either way. The arguments are still where they were.
+#define NO_SYSCALL ((uintptr_t)-1)
+static inline void arch_syscall_restart(regs_t* r, uintptr_t nr) {
+    r->rax = nr;
+    r->rip -= 2;
+}
+
 #endif

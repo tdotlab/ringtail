@@ -5,12 +5,23 @@
 #define RINGTAIL_SIGNAL_H
 
 #include "arch/regs.h"
+#include "ringtail/abi.h"
+
+// Default actions, as masks (abi.h says which signal does what; the
+// rest end the task). SIGKILL and SIGSTOP always take theirs.
+#define SIG_STOPS       (SIGBIT(SIGSTOP) | SIGBIT(SIGTSTP) | SIGBIT(SIGTTIN) | SIGBIT(SIGTTOU))
+#define SIG_DFL_IGNORED (SIGBIT(SIGCHLD) | SIGBIT(SIGWINCH) | SIGBIT(SIGCONT))
+#define SIG_UNCATCHABLE (SIGBIT(SIGKILL) | SIGBIT(SIGSTOP))
 
 // On the way back to user mode with a signal pending and not blocked
 // (interrupt_dispatch), interrupts on: each such signal is dropped if
-// ignored, ends the task if left at its default, or gets its handler
-// called, frames stacked on the program's own stack in that order.
-void signal_deliver(regs_t* r);
+// ignored, stops the task until it is continued or ends it if left at
+// its default, or gets its handler called, frames stacked on the
+// program's own stack in that order. Returns SIGNAL_HANDLED if a
+// handler is set to run: if not, a system call the signal cut short
+// starts again.
+#define SIGNAL_HANDLED 1
+int signal_deliver(regs_t* r);
 // A fault in user mode that sends sig: 1 if the program catches it and
 // its handler is now set to run, 0 if the task must end (the caller
 // says why first, then calls signal_exit).

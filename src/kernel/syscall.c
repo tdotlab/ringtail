@@ -654,6 +654,15 @@ static long sys_wait_job(uintptr_t job, uintptr_t b, uintptr_t c) {
     return task_signalled(current) ? -EINTR : 0;
 }
 
+static long sys_waitpid(uintptr_t id, uintptr_t ustatus, uintptr_t flags) {
+    int status = 0;
+    // Checked first: a report taken must not be lost to a bad pointer.
+    if (copy_to_user((void*)ustatus, &status, sizeof status)) return -EFAULT;
+    int r = task_wait((int)id, (int)flags, &status);
+    if (r > 0 && copy_to_user((void*)ustatus, &status, sizeof status)) return -EFAULT;
+    return r;
+}
+
 static long sys_kill(uintptr_t id, uintptr_t sig, uintptr_t c) {
     (void)c;
     int i = (int)id;
@@ -786,6 +795,7 @@ static const syscall_fn table[NUM_SYSCALLS] = {
     [SYS_TTY_FG] = sys_tty_fg,
     [SYS_WAIT_JOB] = sys_wait_job,
     [SYS_KILL] = sys_kill,
+    [SYS_WAITPID] = sys_waitpid,
     [SYS_SIGACTION] = sys_sigaction,
     [SYS_SIGMASK] = sys_sigmask,
     [SYS_READDIR] = sys_readdir,

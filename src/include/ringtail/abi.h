@@ -82,26 +82,41 @@
 #define SYS_CHAN_LISTEN 71  // (name)                  -> fd that accept takes connections on
 #define SYS_CHAN_CONNECT 72 // (name)                  -> fd of a new channel to the listener
 #define SYS_PTY_OPEN    73  // (int fds[2], const tty_size_t*) -> 0; a pty: fds[0] its master, fds[1] the terminal
-#define NUM_SYSCALLS    74
+#define SYS_WAITPID     74  // (task id or -job, int* status, WAIT_*) -> WAITED_*, or 0 (WAIT_NOHANG, nothing yet); see below
+#define NUM_SYSCALLS    75
 
-// Signals, numbered as on Linux. Each one's default action is to end
-// the program, which then reports EXIT_SIGNAL(sig). A program can
-// ignore a signal or catch it with a handler instead (SYS_SIGACTION),
-// or block it for a while (SYS_SIGMASK), and it stays pending until
-// unblocked; all but SIGKILL, which always ends it. A signal that is
-// pending and not blocked interrupts a blocking call, which returns
-// -EINTR (after the handler, if there is one, has run).
+// Signals, numbered as on Linux. Each has a default action: most end
+// the program, which then reports EXIT_SIGNAL(sig); SIGCHLD and
+// SIGWINCH are ignored; SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU stop it
+// until SIGCONT, which continues a stopped program whatever its own
+// action for it (a handler, if it has one, runs as well). A program
+// can ignore a signal or catch it with a handler instead
+// (SYS_SIGACTION), or block it for a while (SYS_SIGMASK), and it stays
+// pending until unblocked; all but SIGKILL and SIGSTOP, which always
+// do what they do. A signal that is pending and not blocked interrupts
+// a blocking call. If a handler runs, the call returns -EINTR after
+// it; if none does (the signal stopped the program, or was ignored by
+// the time it arrived), the call starts again, so a program stopped
+// and continued in the middle of a read never sees it. An ignored
+// signal is dropped when it is sent, so it interrupts nothing. Sending
+// a stop signal drops a pending SIGCONT, and SIGCONT drops pending
+// stops.
 //
 // Where they come from: SYS_KILL (kill in the shell, SIGTERM unless
 // told otherwise); Ctrl+C sends SIGINT to the foreground job, unless it
 // asked for TTY_NOSIG, and Ctrl+backslash SIGQUIT in any mode (a third
 // within two seconds sends SIGKILL, so a program that catches both
 // cannot lock the terminal); writing to a pipe with no reader sends
-// SIGPIPE (and fails with EPIPE if it is ignored or caught); and a
-// fault sends the signal named for it: SIGSEGV for a bad memory access,
-// SIGILL, SIGFPE, SIGBUS or SIGTRAP. A fault the program does not catch
+// SIGPIPE (and fails with EPIPE if it is ignored or caught); a fault
+// sends the signal named for it: SIGSEGV for a bad memory access,
+// SIGILL, SIGFPE, SIGBUS or SIGTRAP; and a task's parent gets SIGCHLD
+// when it ends, stops or continues. A fault the program does not catch
 // is reported on the screen and in the fault log. If a handler returns
 // from a fault, the instruction runs again.
+//
+// When a task ends, any job it started that has a stopped task gets
+// SIGHUP and then SIGCONT, as it would never be continued otherwise;
+// so does every task of a pty whose master is closed.
 //
 // Spawned programs start with every signal at its default and none
 // blocked.
@@ -120,8 +135,18 @@
 #define SIGPIPE  13
 #define SIGALRM  14
 #define SIGTERM  15
-#define NSIG     16  // signals are 1 to NSIG - 1
+#define SIGCHLD  17
+#define SIGCONT  18
+#define SIGSTOP  19
+#define SIGTSTP  20
+#define SIGTTIN  21
+#define SIGTTOU  22
+#define SIGWINCH 28
+#define NSIG     32  // signals are numbered below NSIG; SIG_ALL says which exist
 #define SIGBIT(sig) (1u << (sig))
+#define SIG_ALL (0xFFFEu /* 1 to 15 */ | SIGBIT(SIGCHLD) | SIGBIT(SIGCONT) | SIGBIT(SIGSTOP) | SIGBIT(SIGTSTP) | \
+                 SIGBIT(SIGTTIN) | SIGBIT(SIGTTOU) | SIGBIT(SIGWINCH))
+#define SIG_EXISTS(sig) ((unsigned)(sig) < NSIG && (SIG_ALL >> (sig) & 1))
 
 #define EXIT_SIGNAL(sig) (-256 - (sig))
 // The signal that ended a program with this exit status, or 0.
@@ -133,7 +158,7 @@
 // SYS_SIGRETURN to go back to where the program was, with its
 // registers and mask as they were. ulib's sigaction fills restorer in.
 // SA_RESETHAND puts the default back as the handler is called.
-// Interrupted calls are not restarted.
+// SIGKILL's and SIGSTOP's actions can be read but not set.
 typedef void (*sighandler_t)(int);
 #define SIG_DFL ((sighandler_t)0)
 #define SIG_IGN ((sighandler_t)1)
@@ -144,6 +169,22 @@ typedef struct { sighandler_t handler; unsigned mask; unsigned flags; void (*res
 #define SIG_BLOCK   0  // SYS_SIGMASK: add these to the mask
 #define SIG_UNBLOCK 1  // take these out
 #define SIG_SETMASK 2  // the mask becomes these
+
+// SYS_WAITPID waits for a task (id > 0), as SYS_JOIN does, or for a
+// job (-job, which must be the caller's own or one it started) to end,
+// stop or continue, and says which, with *status the exit status (the
+// leader's, for a job), or the signal that stopped it, or SIGCONT.
+// Without WAIT_STOPPED or WAIT_CONTINUED only an end counts. A job has
+// ended when none of its tasks is alive, and has stopped when every one
+// still alive is stopped. Each stop and continue is reported once; an
+// end, as often as asked. WAIT_NOHANG returns 0 at once if there is
+// nothing to report.
+#define WAIT_NOHANG    1
+#define WAIT_STOPPED   2
+#define WAIT_CONTINUED 4
+#define WAITED_EXITED    1
+#define WAITED_STOPPED   2
+#define WAITED_CONTINUED 3
 
 // SYS_SPAWN options. By default the child joins the caller's job and
 // its descriptors 0, 1 and 2 are copies of the caller's. SPAWN_NEW_JOB

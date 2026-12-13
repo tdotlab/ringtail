@@ -434,7 +434,8 @@ static int cmd_date(int argc, char** argv) {
 
 static int cmd_kill(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "-l")) {
-        for (int i = 1; i < NSIG; i++) printf("%2d %-5s %s\n", i, signame(i), sigdescr(i));
+        for (int i = 1; i < NSIG; i++)
+            if (signame(i)) printf("%2d %-5s %s\n", i, signame(i), sigdescr(i));
         return 0;
     }
     int sig = SIGTERM, a = 1;

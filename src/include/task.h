@@ -18,6 +18,7 @@ typedef enum {
     TASK_SLEEPING,  // waiting for a tick count
     TASK_BLOCKED,   // waiting on a channel
     TASK_DEAD,      // exited, waiting to be reaped
+    TASK_STOPPED,   // by a stop signal, until SIGCONT or SIGKILL
 } task_state_t;
 
 #define TASK_NAME_MAX 32
@@ -43,6 +44,8 @@ typedef struct task {
     sigaction_t sig_action[NSIG];
     int exit_status;
     int joiners;           // tasks waiting in task_join; keeps the corpse around
+    int stop_sig;          // what stopped it, while TASK_STOPPED
+    int stop_report;       // WAITED_STOPPED or WAITED_CONTINUED not yet seen by a wait, or 0
     uint32_t wake_tick;    // for TASK_SLEEPING, and TASK_BLOCKED when timed
     void* wait_chan;
     int timed;             // blocked with a deadline (task_block_timeout)
@@ -119,10 +122,17 @@ void task_signal_tty(struct tty* tty, int sig);  // every task it is the termina
 // A signal the task must act on is pending: its blocking waits give up
 // with -EINTR.
 static inline int task_signalled(const task_t* t) { return (t->sig_pending & ~t->sig_blocked) != 0; }
+// Stop the current task for sig, until SIGCONT or SIGKILL; with
+// interrupts off (signal_deliver).
+void task_stop(int sig);
 // Wait for a task to exit and return its exit status.
 int task_join(int id);
 // Wait until no live task belongs to the job.
 void task_wait_job(int job);
+// SYS_WAITPID (abi.h): wait for a task (id > 0) or a job (-job) to end,
+// or with flags to stop or continue. Returns a WAITED_* and sets
+// *status, or 0 for WAIT_NOHANG with nothing to report, or an error.
+int task_wait(int id, int flags, int* status);
 int task_job_alive(int job);
 
 task_t* task_find(int id);

@@ -277,6 +277,7 @@ void interrupt_dispatch(regs_t* r) {
         return;  // no scheduling, no kill: not on this stack
     }
     int took = 0;  // the lock, on the way in: it is let go on the way out
+    uintptr_t nr = NO_SYSCALL;  // the system call this frame made, if it made one
     if (apic_on && r->vector == IRQ_BASE + IRQ_TIMER) {
         // Each CPU's own timer, which touches only that CPU's block
         // (timer.c), so it needs the lock only to switch tasks; and if
@@ -319,6 +320,7 @@ void interrupt_dispatch(regs_t* r) {
         } else if (r->vector == SYSCALL_VECTOR) {
             // System calls run with interrupts on: they may block, and
             // the timer must be able to preempt a long one.
+            nr = SYSCALL_NR(r);
             sti();
             syscall_handle(r);
             cli();
@@ -331,10 +333,15 @@ void interrupt_dispatch(regs_t* r) {
     // Signals take effect here, on the way back to ring 3, where the
     // task holds no kernel locks and has nothing half done: a handler's
     // frame goes on the program's stack, or the task ends.
+    // A call that a signal cut short starts again if no handler ran:
+    // the signal stopped the task, or was ignored by the time it came.
     if (regs_from_user(r) && task_signalled(current)) {
         sti();
-        signal_deliver(r);
+        int how = signal_deliver(r);
         cli();
+        if (nr != NO_SYSCALL && nr != SYS_SIGRETURN && !(how & SIGNAL_HANDLED)
+            && (long)SYSCALL_RET(r) == -EINTR)
+            arch_syscall_restart(r, nr);
     }
     // took is this frame's, on this task's stack, so it holds after a
     // switch: a frame that came in without the lock goes back where

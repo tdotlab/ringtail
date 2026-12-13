@@ -77,17 +77,24 @@ static const struct { const char* name; const char* descr; } signals[NSIG] = {
     [SIGPIPE] = { "PIPE", "Broken pipe" },
     [SIGALRM] = { "ALRM", "Alarm clock" },
     [SIGTERM] = { "TERM", "Terminated" },
+    [SIGCHLD] = { "CHLD", "Child exited" },
+    [SIGCONT] = { "CONT", "Continued" },
+    [SIGSTOP] = { "STOP", "Stopped (signal)" },
+    [SIGTSTP] = { "TSTP", "Stopped" },
+    [SIGTTIN] = { "TTIN", "Stopped (tty input)" },
+    [SIGTTOU] = { "TTOU", "Stopped (tty output)" },
+    [SIGWINCH] = { "WINCH", "Window changed" },
 };
 
-const char* signame(int sig) { return sig > 0 && sig < NSIG ? signals[sig].name : 0; }
-const char* sigdescr(int sig) { return sig > 0 && sig < NSIG ? signals[sig].descr : 0; }
+const char* signame(int sig) { return sig > 0 && SIG_EXISTS(sig) ? signals[sig].name : 0; }
+const char* sigdescr(int sig) { return sig > 0 && SIG_EXISTS(sig) ? signals[sig].descr : 0; }
 
 int signum(const char* s) {
     uint32_t n;
-    if (!parse_uint(s, &n)) return n < NSIG ? (int)n : -1;
+    if (!parse_uint(s, &n)) return n == 0 || SIG_EXISTS(n) ? (int)n : -1;
     if ((s[0] | 32) == 's' && (s[1] | 32) == 'i' && (s[2] | 32) == 'g') s += 3;
     for (int i = 1; i < NSIG; i++)
-        if (!strcasecmp(s, signals[i].name)) return i;
+        if (signals[i].name && !strcasecmp(s, signals[i].name)) return i;
     return -1;
 }
 
