@@ -148,6 +148,42 @@ int shos_spawn(const char* path, char* const* argv, const int fds[3], int fd3, i
     return pid;
 }
 
+int shos_fork(const int fds[3], int how, int lead) {
+    (void)how;
+    (void)lead;
+    pid_t pid = fork();
+    if (pid) return pid < 0 ? -errno : pid;
+    int moved[3];
+    for (int i = 0; i < 3; i++) moved[i] = fds[i] >= 0 ? fcntl(fds[i], F_DUPFD, 64) : -1;
+    for (int i = 0; i < 3; i++) {
+        if (moved[i] >= 0) dup2(moved[i], i);
+        else close(i);
+    }
+    for (int fd = 3; fd < 1024; fd++) close(fd);
+    signal(SIGPIPE, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGQUIT, SIG_DFL);
+    return 0;
+}
+
+int shos_exec(const char* path, char* const* argv) {
+    static const int sigs[] = { SIGPIPE, SIGINT, SIGQUIT };
+    struct sigaction old[3], dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    for (int i = 0; i < 3; i++) sigaction(sigs[i], &dfl, &old[i]);
+    for (int fd = SHOS_SAVE_FIRST; fd < SHOS_SAVE_END; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    int e;
+    if (path == SHOS_SELF) {
+        execv("/proc/self/exe", argv);
+        e = errno;
+    } else {
+        e = exec_path(path, argv);
+    }
+    for (int i = 0; i < 3; i++) sigaction(sigs[i], &old[i], 0);
+    return -e;
+}
+
 int shos_wait(int id, int* sig) {
     int st;
     *sig = 0;

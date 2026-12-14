@@ -98,6 +98,21 @@ static int second(int argc, char** argv) {
             if (sys_shm_new(4096, &info) < 0) return 1;
         return 0;
     }
+    if (!strcmp(m, "dfl")) {  // for the shell's tests: what a program run by exec starts with
+        sigaction_t old;
+        for (int s = 1; s < NSIG; s++)
+            if (SIG_EXISTS(s) && (sys_sigaction(s, 0, &old) || old.handler != SIG_DFL)) {
+                printf("signal %d is not SIG_DFL\n", s);
+                return 1;
+            }
+        printf(sys_sigmask(SIG_BLOCK, 0) ? "some signals blocked\n" : "all signals default\n");
+        return 0;
+    }
+    if (!strcmp(m, "masked") && argc > 2) {  // run the rest with SIGTERM blocked, for the shell's tests
+        sys_sigmask(SIG_BLOCK, SIGBIT(SIGTERM));
+        sys_exec(argv[2], (const char* const*)argv + 2);
+        return 99;
+    }
     if (!strcmp(m, "nop")) return 0;
     if (!strcmp(m, "end")) {  // the test itself, after its last exec
         int n = num(argv[2]) + 1, bad = num(argv[3]);

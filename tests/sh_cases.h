@@ -48,6 +48,7 @@ static const sh_case_t sh_cases[] = {
     { "set -- a; shift 3; echo no", "", 0, 1, "", 0, 2, 1 },
     { "echo $\077; false; echo $\077; true; echo $\077", "", 0, 7, "0\0121\0120\012", 6, 0, 0 },
     { "(exit 7); echo $\077", "", 0, 7, "7\012", 2, 0, 0 },
+    { "for i in 1 2; do (break; echo no); echo $i; done", "", 0, 7, "no\0121\012no\0122\012", 10, 0, 0 },
     { "x=1 y=2; echo $x$y; x=$y y=$x; echo $x $y", "", 0, 7, "12\0122 2\012", 7, 0, 0 },
     { "a=b=c; echo $a", "", 0, 7, "b=c\012", 4, 0, 0 },
     { "x='$y'; y=1; echo $x \"$x\"", "", 0, 7, "$y $y\012", 6, 0, 0 },

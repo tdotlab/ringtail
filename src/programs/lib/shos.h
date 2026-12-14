@@ -61,6 +61,16 @@ enum {
 };
 #define SHOS_SELF ((const char*)0)
 int shos_spawn(const char* path, char* const* argv, const int fds[3], int fd3, int how, int lead);
+// A copy of the shell, for a subshell: how and lead as for shos_spawn.
+// 0 in the copy, its task id in the caller, or -errno. The copy has
+// fds[0..2] as its 0, 1 and 2 (-1: closed) and nothing else open, and
+// signals as a program starts with them.
+int shos_fork(const int fds[3], int how, int lead);
+// Replaces the shell with a program (exec), path and argv as for
+// shos_spawn, which keeps the shell's descriptors but the ones it saves
+// redirections in, and starts with signals as a program does. Returns only
+// if that failed: -errno, the shell as it was.
+int shos_exec(const char* path, char* const* argv);
 // Waits for task id to end: its exit status (0-255), with *sig set to
 // the signal that ended it or 0. -EINTR if a signal came first.
 int shos_wait(int id, int* sig);

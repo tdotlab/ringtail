@@ -2198,8 +2198,8 @@ def sortuniq_tests(m, t, url):
 def script_tests(m, t):
     """The shell as a language (lib/shcore.c under Saklas): commands over
     several lines at the prompt, scripts run as sh FILE, ./FILE, sh -c
-    and on standard input, and the parts that need a shell of their own
-    (subshells, $( ), a loop in a pipeline) on a system with no fork."""
+    and on standard input, the parts that run in a copy of the shell
+    (subshells, $( ), a loop in a pipeline), and exec."""
     def run(c, timeout=30):
         return re.sub(r"\x1b\[[0-9;]*m", "", m.run(c, timeout=timeout)).replace("\r", "").rstrip()
 
@@ -2265,6 +2265,11 @@ def script_tests(m, t):
     m.send("\x03")
     out = plain(m.expect(PROMPT, 5))
     t.check("and a loop at the prompt", "^C" in out, out)
+    m.send("(while true; do :; done)\r")
+    time.sleep(1)
+    m.send("\x03")
+    out = plain(m.expect(PROMPT, 5))
+    t.check("and a subshell that loops", "^C" in out, out)
     m.send("while true\r")
     m.expect(rb"\n> ", 5)
     m.send("\x03")
@@ -2272,8 +2277,44 @@ def script_tests(m, t):
     out = run("echo after")
     t.check("Ctrl+C at a > prompt drops the unfinished command", out == "after", out)
 
+    # A subshell is a copy of the shell (fork): it has what the shell has.
+    out = run("f() { echo fn $1; }; g=7; (f x; echo $g) | cat")
+    t.check("a subshell in a pipeline has the shell's functions and variables", out == "fn x\n7", out)
+    out = run("(echo a; echo b) | (while read l; do echo \"<$l>\"; done)")
+    t.check("a subshell reading from a subshell sees the end of what it writes", out == "<a>\n<b>", out)
+    out = run("f() { (return 3); echo st $?; }; f")
+    t.check("return in a subshell ends only the subshell", out == "st 3", out)
+    out = run("for i in $(seq 200); do (true) & done; wait; echo $(echo all) done")
+    t.check("200 subshells in the background, then $( ) still works",
+            out.count("started in the background") == 200 and out.split("\n")[-1] == "all done", out[-300:])
+
+    # exec replaces the shell: same task, nothing after it runs.
+    out = run("sh -c 'echo $$; exec sh -c \"echo \\$\\$\"'")
+    ids = out.split()
+    t.check("exec keeps the task: the new program has the shell's id", len(ids) == 2 and ids[0] == ids[1], out)
+    out = run("sh -c 'exec echo replaced; echo not here'")
+    t.check("nothing after exec runs", out == "replaced", out)
+    out = run("sh -c 'exec echo kept > ex.txt'; cat ex.txt")
+    t.check("exec with a redirection: the program writes there", out == "kept", out)
+    out = run("sh -c 'exec exectest fds 10 11 12 13 14 15 - 0 1 2 > ex.txt'; echo st $?")
+    t.check("and the descriptors the shell keeps for itself do not go with it", out == "st 0", out)
+    out = run("sh -c 'exec ./count.sh 2'")
+    t.check("exec of a script runs it in a fresh shell", out == "line 1\nline 2\nother\n[exit status 2]", out)
+    out = run("sh -c 'exec nosuch; echo no'")
+    t.check("exec of a missing program ends a script with 127", "nosuch: not found" in out and "no" not in out.split() and "[exit status 127]" in out, out)
+    out = run("(exec exectest dfl)")
+    t.check("a subshell starts with the signals a program does, not the prompt's", out == "all signals default", out)
+    out = run("exectest masked /SAKLAS -c '(exec exectest dfl)'")
+    t.check("and with none blocked, even when the shell has some", out == "all signals default", out)
+    m.send("sh\r")
+    m.expect(PROMPT, 10)
+    out = run("exec exectest dfl")
+    t.check("and exec from a shell at a prompt hands on none it ignores", out == "all signals default", out)
+    out = run("exec nosuch; echo still here")
+    t.check("but the prompt stays", "nosuch: not found" in out and out.endswith("still here"), out)
+
     run("cd /")
-    run("rm shtest/count.sh shtest/err.txt shtest/nums shtest/big.sh")
+    run("rm shtest/count.sh shtest/err.txt shtest/nums shtest/big.sh shtest/ex.txt")
     run("rmdir shtest")
     t.check("and it all cleans up", "SHTEST" not in run("ls /").upper())
 

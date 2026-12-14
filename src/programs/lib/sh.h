@@ -5,11 +5,10 @@
 // and here-documents, variables and parameters, $( ), $(( )), field
 // splitting and wildcards. The system underneath is shos.h.
 //
-// There is no fork. A part of a command that must run apart from the
-// shell (a subshell, a pipeline's stage that is not a program, a
-// command substitution, something in the background) runs in a new
-// shell, `sh -S`, which reads what it needs over descriptor 3: the
-// variables, functions and parameters, and the text to run.
+// A part of a command that must run apart from the shell (a subshell,
+// a pipeline's stage that is not a program, a command substitution,
+// something in the background) runs in a copy of the shell (shos_fork),
+// which has everything the shell had: variables, functions, parameters.
 #ifndef RINGTAIL_SH_H
 #define RINGTAIL_SH_H
 
@@ -37,7 +36,7 @@ typedef struct {
 } sh_front_t;
 
 // Runs the shell as argv asks: `sh -c TEXT [NAME ARGS]`, `sh FILE
-// [ARGS]`, `sh -S` (a child shell), or commands on standard input.
+// [ARGS]`, or commands on standard input.
 // Returns the exit status, or SH_INTERACTIVE when standard input is a
 // terminal and the front end should run its prompt.
 #define SH_INTERACTIVE (-1)

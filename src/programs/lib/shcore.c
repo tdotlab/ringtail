@@ -2419,13 +2419,11 @@ static char* hd_text(redir_t* r, int* len) {
     return expand_str(b, n, C_HD, len);
 }
 
-// A pipe holding a here-document's text: its reading end, or -1 (said).
-static void rec(str_t* b, char type, const char* s, int n);
-static int spawn_records(str_t* b, const int fds[3], int how, int lead);
+static int fork_shell(const int fds[3], int how, int lead);
 
-// A here-document as the read end of a pipe. One bigger than a pipe holds
-// is written by a shell of its own (`sh -S` with a w record), since its
-// reader has not started yet.
+// A here-document as the read end of a pipe, or -1 (said). One bigger
+// than a pipe holds is written by a copy of the shell, since its reader
+// has not started yet.
 static int hd_pipe(redir_t* r) {
     int len;
     char* t = hd_text(r, &len);
@@ -2438,11 +2436,12 @@ static int hd_pipe(redir_t* r) {
     if (len <= HEREDOC_MAX) {
         write_all(p[1], t, len);
     } else {
-        str_t b = { 0, 0, 0 };
-        rec(&b, 'w', t, len);
         int fds[3] = { 0, p[1], 2 };
-        int id = spawn_records(&b, fds, SHJ_SAME, 0);
-        free(b.s);
+        int id = fork_shell(fds, SHJ_SAME, 0);
+        if (id == 0) {
+            write_all(1, t, len);
+            shos_exit(0);
+        }
         if (id < 0) {
             shos_close(p[0]);
             shos_close(p[1]);
@@ -2807,116 +2806,85 @@ int sh_job_lead(const char* who, const char* spec, int* stopped) {
     return jobs[k].lead;
 }
 
-// Starts a program: its task id, or -1 having said why (*st: the status).
-// A file that is not a program is read by the shell, as a script.
-static int spawn_prog(char** argv, const int fds[3], int fd3, int how, int lead, int* st, int explicit_run) {
+// A file that is not a program is read by the shell, as a script: the
+// argv that runs argv's file that way (free a->v after).
+static void script_argv(argv_t* a, char** argv) {
+    static char sh[] = "sh";
     const char* name = argv[0];
-    int id = shos_spawn(name, argv, fds, fd3, how, lead);
+    av_add(a, sh);
+    char* path = (char*)name;
+    if (!strchr(name, '/')) {  // a bare name is a program in the root
+        size_t n = strlen(name);
+        path = aalloc(n + 2);
+        path[0] = '/';
+        memcpy(path + 1, name, n);
+    }
+    av_add(a, path);
+    for (int k = 1; argv[k]; k++) av_add(a, argv[k]);
+}
+
+// Says why program name could not start (err: -errno), on fd 2 or the
+// shell's own; the status for it, 127 or 126.
+static int prog_failed(const char* name, int err, int fd2, int explicit_run) {
+    int keep = say_fd, st;
+    if (fd2 >= 0) say_fd = fd2;
+    int bare = !strchr(name, '/') && !strchr(name, '.');
+    if ((err == -E_NOENT || err == -E_INVAL) && bare) {
+        if (S.ui && !explicit_run) say("Unknown command '%s'; try 'help'", name);
+        else say("%s: not found", name);
+        st = 127;
+    } else {
+        say("%s: %s", name, shos_strerror(name, -err));
+        st = err == -E_NOENT ? 127 : 126;
+    }
+    say_fd = keep;
+    return st;
+}
+
+// Starts a program: its task id, or -1 having said why (*st: the status).
+static int spawn_prog(char** argv, const int fds[3], int fd3, int how, int lead, int* st, int explicit_run) {
+    int id = shos_spawn(argv[0], argv, fds, fd3, how, lead);
     if (id == -E_NOEXEC) {
         argv_t a = { 0, 0, 0 };
-        static char sh[] = "sh";
-        av_add(&a, sh);
-        char* path = (char*)name;
-        if (!strchr(name, '/')) {  // a bare name is a program in the root
-            size_t n = strlen(name);
-            path = aalloc(n + 2);
-            path[0] = '/';
-            memcpy(path + 1, name, n);
-        }
-        av_add(&a, path);
-        for (int k = 1; argv[k]; k++) av_add(&a, argv[k]);
+        script_argv(&a, argv);
         id = shos_spawn(SHOS_SELF, a.v, fds, fd3, how, lead);
         free(a.v);
     }
     if (id >= 0) return id;
-    int keep = say_fd;
-    if (fds[2] >= 0) say_fd = fds[2];
-    int bare = !strchr(name, '/') && !strchr(name, '.');
-    if ((id == -E_NOENT || id == -E_INVAL) && bare) {
-        if (S.ui && !explicit_run) say("Unknown command '%s'; try 'help'", name);
-        else say("%s: not found", name);
-        *st = 127;
-    } else {
-        say("%s: %s", name, shos_strerror(name, -id));
-        *st = id == -E_NOENT ? 127 : 126;
-    }
-    say_fd = keep;
+    *st = prog_failed(argv[0], id, fds[2], explicit_run);
     return -1;
 }
 
-static void rec(str_t* b, char type, const char* s, int n) {
-    char nb[24];
-    sputc(b, type);
-    sputs(b, itoa64(n, nb));
-    sputc(b, ':');
-    sput(b, s, n);
-}
-
-static void rec_kv(str_t* b, char type, const char* k, const char* v, int vn) {
-    char nb[24];
-    int kn = (int)strlen(k);
-    sputc(b, type);
-    sputs(b, itoa64(kn + 1 + vn, nb));
-    sputc(b, ':');
-    sput(b, k, kn);
-    sputc(b, '=');
-    sput(b, v, vn);
-}
-
-static void rec_num(str_t* b, char type, int64_t v) {
-    char nb[24];
-    itoa64(v, nb);
-    rec(b, type, nb, (int)strlen(nb));
-}
-
-// Starts a shell of its own (sh -S) to run text, with everything it needs
-// to know sent over its descriptor 3. Its task id, or -1 (said).
-// Starts `sh -S` and hands it the records in b: its task id, or -1 (said).
-static int spawn_records(str_t* b, const int fds[3], int how, int lead) {
-    int p[2], e = shos_pipe(p);
-    if (e < 0) {
-        say("pipe: %s", shos_strerror("pipe", -e));
-        return -1;
-    }
-    static char a0[] = "sh", a1[] = "-S";
-    char* argv[] = { a0, a1, 0 };
-    int id = shos_spawn(SHOS_SELF, argv, fds, p[0], how, lead);
-    shos_close(p[0]);
+// Starts a copy of the shell (a subshell) with fds as its 0, 1 and 2: 0
+// in the copy, its task id here, or -1 (said). The copy starts as a shell
+// apart would: not the prompt's, with no jobs or loops of its own and
+// nothing being collected; it runs its part and ends with shos_exit.
+static int fork_shell(const int fds[3], int how, int lead) {
+    int id = shos_fork(fds, how, lead);
     if (id < 0) {
-        shos_close(p[1]);
-        say("sh: %s", shos_strerror("sh", -id));
+        say("fork: %s", shos_strerror("fork", -id));
         return -1;
     }
-    write_all(p[1], b->s, b->n);
-    shos_close(p[1]);
-    return id;
+    if (id) return id;
+    S.interactive = 0;
+    S.loops = 0;
+    S.cap = 0;
+    S.slots = 0;  // fds 3 and up are shut
+    S.nbg = 0;
+    S.did_subst = 0;
+    in_stage = 0;
+    while (njobs) job_del(njobs - 1);
+    return 0;
 }
 
-static int spawn_shell(const char* text, int n, const int fds[3], int how, int lead) {
-    str_t b = { 0, 0, 0 };
-    for (int h = 0; h < NBUCKETS; h++)
-        for (var_t* v = vars[h]; v; v = v->next) rec_kv(&b, 'v', v->name, v->val, (int)strlen(v->val));
-    for (func_t* f = funcs; f; f = f->next) rec_kv(&b, 'f', f->name, f->body, f->len);
-    const char* a = S.arg0 ? S.arg0 : "sh";
-    rec(&b, '0', a, (int)strlen(a));
-    for (int k = 0; k < S.pc; k++) rec(&b, 'p', S.pv[k], (int)strlen(S.pv[k]));
-    char o[16];
-    int k = 0;
-    if (S.opt_e) o[k++] = 'e';
-    if (S.opt_u) o[k++] = 'u';
-    if (S.opt_x) o[k++] = 'x';
-    if (S.opt_f) o[k++] = 'f';
-    if (S.noerrexit) o[k++] = 'N';
-    if (S.ui) o[k++] = 'i';
-    if (S.fdepth || S.dotdepth) o[k++] = 'F';
-    rec(&b, 'o', o, k);
-    rec_num(&b, '?', S.last);
-    rec_num(&b, '$', S.pid);
-    rec_num(&b, '!', S.bg);
-    rec(&b, 'c', text, n);
-    int id = spawn_records(&b, fds, how, lead);
-    free(b.s);
-    return id;
+static int finish(void);
+
+// Runs x in a subshell: its task id, or -1 (said).
+static int fork_node(node_t* x, const int fds[3], int how, int lead) {
+    int id = fork_shell(fds, how, lead);
+    if (id) return id;
+    run(x);
+    shos_exit(finish());
 }
 
 // x runs a program that can be started as it is: its first word is typed
@@ -2961,11 +2929,7 @@ static int spawn_apart(node_t* x, const int fds_in[3], int how, int lead, int* s
         arelease(m);
         return id;
     }
-    int len;
-    char* text = rebuild(x, &len);
-    int id = spawn_shell(text, len, fds_in, how, lead);
-    free(text);
-    return id;
+    return fork_node(x, fds_in, how, lead);
 }
 
 static int run_prog(node_t* x, argv_t* av) {
@@ -3076,7 +3040,11 @@ static void run_capture(const char* text, int n, str_t* out) {
             say("pipe: %s", shos_strerror("pipe", -e));
         } else {
             int fds[3] = { 0, p[1], 2 };
-            id = spawn_shell(text, n, fds, SHJ_SAME, 0);
+            id = fork_shell(fds, SHJ_SAME, 0);
+            if (id == 0) {
+                run_text(text, n, 1, 0, 0);
+                shos_exit(finish());
+            }
         }
     }
 collect:
@@ -3472,11 +3440,8 @@ static int run_subshell(node_t* x) {
     int r = prog_fds(x->redirs, fds, &fd3, opened, &nopen);
     arelease(m);
     if (r < 0) return 1;
-    int len;
-    char* text = rebuild(x->a, &len);
     int how = S.interactive ? SHJ_NEW_FG : SHJ_SAME;
-    int id = spawn_shell(text, len, fds, how, 0);
-    free(text);
+    int id = fork_node(x->a, fds, how, 0);
     close_all(opened, nopen);
     if (id < 0) return 2;
     int st;
@@ -4450,10 +4415,22 @@ static int b_cd(int argc, char** argv) {
     return 0;
 }
 
+// exec PROG: the shell becomes PROG, keeping its task, its job and its
+// descriptors (not the ones it keeps for itself). Only if that fails
+// does exec return: a shell reading a script or -c ends, with 127 or
+// 126, and the prompt stays (as bash's does).
 static int b_exec(int argc, char** argv) {
     if (argc < 2) return 0;  // (the redirections stay: run_builtin)
-    int st = run_argv(argv + 1);
-    if (!S.ctl) {
+    char** av = argv + 1;
+    int e = shos_exec(av[0], av);
+    if (e == -E_NOEXEC) {
+        argv_t a = { 0, 0, 0 };
+        script_argv(&a, av);
+        e = shos_exec(SHOS_SELF, a.v);
+        free(a.v);
+    }
+    int st = prog_failed(av[0], e, -1, 1);
+    if (!S.interactive && !S.ctl) {
         S.ctl = CTL_EXIT;
         S.exit_status = st;
     }
@@ -4526,83 +4503,12 @@ static int finish(void) {
     return st & 255;
 }
 
-// sh -S: everything comes over descriptor 3 (spawn_shell).
-static int child_main(void) {
-    str_t in = { 0, 0, 0 };
-    read_all(3, &in);
-    shos_close(3);
-    const char* text = "";
-    int tn = 0, i = 0;
-    argv_t pv = { 0, 0, 0 };
-    while (i < in.n) {
-        char type = in.s[i++];
-        int64_t len = 0;
-        while (i < in.n && is_digit((unsigned char)in.s[i]) && len < (1 << 30)) len = len * 10 + (in.s[i++] - '0');
-        if (i >= in.n || in.s[i] != ':' || len > in.n - i - 1) break;
-        i++;
-        const char* d = in.s + i;
-        int n = (int)len, eq = 0;
-        i += n;
-        while (eq < n && d[eq] != '=') eq++;
-        switch (type) {
-        case 'v':
-            if (eq < n) {
-                char* v = xstrndup(d + eq + 1, (size_t)(n - eq - 1));
-                vsetn(d, eq, v);
-                free(v);
-            }
-            break;
-        case 'f':
-            if (eq < n) fdefine(d, eq, xstrndup(d + eq + 1, (size_t)(n - eq - 1)), n - eq - 1);
-            break;
-        case 'p': av_add(&pv, xstrndup(d, (size_t)n)); break;
-        case '0':
-            free(S.arg0);
-            S.arg0 = xstrndup(d, (size_t)n);
-            break;
-        case 'o':
-            for (int k = 0; k < n; k++) {
-                int* p = opt_ref(d[k]);
-                if (p) *p = 1;
-                else if (d[k] == 'N') S.noerrexit = 1;
-                else if (d[k] == 'i') S.ui = 1;
-                else if (d[k] == 'F') S.fdepth = 1;
-            }
-            break;
-        case '?':
-        case '$':
-        case '!': {
-            int64_t v = 0;
-            for (int k = 0; k < n && is_digit((unsigned char)d[k]); k++) v = v * 10 + (d[k] - '0');
-            if (type == '?') S.last = (int)v;
-            else if (type == '$') S.pid = (int)v;
-            else S.bg = (int)v;
-            break;
-        }
-        case 'c':
-            text = d;
-            tn = n;
-            break;
-        case 'w':  // only write this out (hd_pipe)
-            write_all(1, d, n);
-            free(in.s);
-            return 0;
-        }
-    }
-    set_params(pv.v, pv.n);
-    for (int k = 0; k < pv.n; k++) free(pv.v[k]);
-    free(pv.v);
-    run_text(text, tn, 1, 0, 0);
-    free(in.s);
-    return finish();
-}
-
 int sh_main(const sh_front_t* front, int argc, char** argv) {
     S.front = front;
     S.pid = shos_getpid();
     S.arg0 = xstrdup(argc > 0 && argv[0] ? argv[0] : "sh");
     set_params(0, 0);
-    int a = 1, cmd = 0, child = 0, from_stdin = 0, interactive = 0;
+    int a = 1, cmd = 0, from_stdin = 0, interactive = 0;
     for (; a < argc; a++) {
         char* s = argv[a];
         if ((s[0] != '-' && s[0] != '+') || !s[1]) {
@@ -4618,7 +4524,6 @@ int sh_main(const sh_front_t* front, int argc, char** argv) {
             int* p = opt_ref(s[i]);
             if (p) *p = on;
             else if (s[i] == 'c') cmd = 1;
-            else if (s[i] == 'S') child = 1;
             else if (s[i] == 's') from_stdin = 1;
             else if (s[i] == 'i') interactive = 1;
             else {
@@ -4627,7 +4532,6 @@ int sh_main(const sh_front_t* front, int argc, char** argv) {
             }
         }
     }
-    if (child) return child_main();
     if (cmd) {
         if (a >= argc) {
             say("-c: needs the commands to run");

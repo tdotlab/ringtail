@@ -84,6 +84,7 @@ case("set -- a b c; shift; echo $@; shift 2; echo $# \"$@\".")
 only_c("set -- a; shift 3; echo no", ref="dash")
 case("echo $?; false; echo $?; true; echo $?")
 case("(exit 7); echo $?")
+case("for i in 1 2; do (break; echo no); echo $i; done")  # a subshell is outside the loop
 case("x=1 y=2; echo $x$y; x=$y y=$x; echo $x $y")
 case("a=b=c; echo $a")
 case("x='$y'; y=1; echo $x \"$x\"")

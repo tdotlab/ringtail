@@ -64,6 +64,43 @@ int shos_spawn(const char* path, char* const* argv, const int fds[3], int fd3, i
     return sys_spawn_opts(path == SHOS_SELF ? "/SAKLAS" : path, (const char* const*)argv, &o);
 }
 
+int shos_fork(const int fds[3], int how, int lead) {
+    static const int flags[] = { 0, SPAWN_NEW_JOB | SPAWN_FOREGROUND, SPAWN_NEW_JOB, SPAWN_JOIN };
+    int id = sys_fork(flags[how], how == SHJ_JOIN ? lead : 0);
+    if (id) return id;
+    // Each of fds goes up out of the way first, so no dup2 clobbers
+    // another's source; then into place, and everything else shuts.
+    int up[3], t = MAX_FDS;
+    for (int i = 0; i < 3; i++) {
+        up[i] = -1;
+        if (fds[i] < 0) continue;
+        do t--;
+        while (t == fds[0] || t == fds[1] || t == fds[2]);
+        if (sys_dup2(fds[i], t) == t) up[i] = t;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (up[i] >= 0) sys_dup2(up[i], i);
+        else sys_close(i);
+    }
+    for (int fd = 3; fd < MAX_FDS; fd++) sys_close(fd);
+    for (int s = 1; s < NSIG; s++)
+        if (SIG_EXISTS(s)) signal(s, SIG_DFL);
+    sys_sigmask(SIG_SETMASK, 0);
+    sh_interrupted = 0;
+    return 0;
+}
+
+int shos_exec(const char* path, char* const* argv) {
+    sigaction_t old[NSIG], dfl = { SIG_DFL, 0, 0, 0 };
+    for (int s = 1; s < NSIG; s++)
+        if (SIG_EXISTS(s) && sys_sigaction(s, 0, &old[s]) == 0 && old[s].handler != SIG_DFL) sys_sigaction(s, &dfl, 0);
+    for (int fd = SHOS_SAVE_FIRST; fd < SHOS_SAVE_END; fd++) sys_fdflags(fd, FD_CLOEXEC);
+    int e = sys_exec(path == SHOS_SELF ? "/SAKLAS" : path, (const char* const*)argv);
+    for (int s = 1; s < NSIG; s++)
+        if (SIG_EXISTS(s) && old[s].handler != SIG_DFL) sys_sigaction(s, &old[s], 0);
+    return e;
+}
+
 int shos_wait(int id, int* sig) {
     int st = sys_join(id);
     *sig = EXIT_SIGNUM(st);

@@ -387,7 +387,13 @@ kernel touches it. The numbers and structures are in
 `src/programs/lib/ulib.h`. A spawned program inherits copies of its
 parent's standard input, output and error (descriptors 0-2), and spawn
 can remap them, hand over one more as descriptor 3, or put the program in
-a new or existing job. The shell is
+a new or existing job. `fork` makes a copy of the caller, with the same
+job flags: the child has its own copy of the memory and shares the open
+files, shared memory, directory and signal actions. `exec` replaces the
+caller's program and keeps the task: its id, job, parent and open files,
+except those marked close-on-exec (`O_CLOEXEC`, or `fdflags` on one
+already open); caught signals go back to the default and ignored ones
+stay ignored. The shell is
 an ordinary program: everything it shows comes through syscalls such as
 `readdir`, `kinfo` (version, memory, heap, tasks, faults, memory map,
 disk) and `kill`. Pipes are 4 KB kernel buffers: a reader waits for data
@@ -671,12 +677,12 @@ command line that fails shows `[exit status N]`.
 `sh FILE [args...]` (or `saklas FILE`) runs a script, as does `./FILE` for
 a file that is not a program; `sh -c 'TEXT' [name args...]` runs TEXT,
 and `sh` reads commands from standard input when that is not the
-terminal (`cat x.sh | sh`). There is no fork, so whatever must run apart
-from the shell (a subshell, `$(...)` that is not a plain program, a loop
-in a pipeline, something in the background) runs in a new copy of the
-shell that gets the variables, functions and parameters over descriptor
-3; a program in a pipeline or in the background runs as itself, so
-`tasks` and `kill` see it. The language lives in
+terminal (`cat x.sh | sh`). Whatever must run apart from the shell (a
+subshell, `$(...)` that is not a plain program, a loop in a pipeline,
+something in the background) runs in a fork of it, with the variables,
+functions and parameters as they were; a program in a pipeline or in the
+background is spawned and runs as itself, so `tasks` and `kill` see it.
+`exec` replaces the shell with the program, which keeps its task id. The language lives in
 `src/programs/lib/shcore.c`, apart from the console, so the host test
 (`tests/test_sh.c`) can check it against bash --posix on some 500 scripts.
 Ctrl+C stops every program in a pipeline, and Ctrl+Z stops the lot and
@@ -828,8 +834,9 @@ up after boot does not get a sync of its own, and a boot with no
 answer from DNS waits on the resolver (up to 4 s a DNS server) before
 the shell starts. `sntp` takes one answer from one server, with no NTS,
 so nobody can vouch for it: someone in the middle, or a lying DHCP
-server, can set the clock to any time after the system was built. There is no
-`fork`/`exec` (programs start other programs with `spawn`). Signals
+server, can set the clock to any time after the system was built. `fork` copies
+the caller's memory at once (there is no copy-on-write), so forking a big
+program costs its whole size in time and memory. Signals
 are a small set (no siginfo, no SA_RESTART, so a call interrupted by a
 handler returns EINTR, and sockets do not send SIGPIPE). Ctrl+Z does
 nothing while a program owns the display, since that program reads the
@@ -853,8 +860,8 @@ b`, stopping `a` means `b` never runs), nothing says `Done` when a
 background job ends, it remembers 32 jobs and forgets the oldest, and
 `wait` with no arguments waits for a stopped job too, until Ctrl+C.
 `export` marks a variable but there is no
-environment for programs to read, and since there is no `fork` a
-subshell is a new copy of the shell, so one costs a program start.
+environment for programs to read. A subshell is a `fork` of the whole
+shell, which costs about two starts of a small program.
 
 Certificates are checked, but not everything about them is: there is
 no revocation (no CRLs, no OCSP), so a certificate its CA has taken

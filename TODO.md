@@ -363,7 +363,7 @@ without `trap`, `getopts`, `command`/`type`, `readonly`, aliases and `~`.
 point (it has `sh_interrupted` for SIGINT only). Add each with cases in
 `tests/gen_sh_cases.py`, regenerated against bash --posix, and a QEMU
 case where the console matters. An environment for programs (`export`
-reaching them) needs spawn to carry one, which is an ABI change.
+reaching them) needs spawn and exec to carry one, which is an ABI change.
 
 **A resolver cache.** The resolver is a library linked into each program,
 so a cache there only lives as long as one program. A cache worth having is
@@ -415,7 +415,8 @@ what each program reads itself; Files cannot copy or move. kenoma
 refuses screens under 640x480, so there is no desktop in VGA text mode
 (pleroma itself still starts at 320x200).
 
-**fork/exec**, **finer kernel locks**, **IPv6**, and **TLS session resumption**: each one
+**Copy-on-write fork**, **finer kernel locks**, **IPv6**, and **TLS session resumption**: each one
 reaches into the scheduler, memory, the syscall interface or the protocol
-state machine, where a quiet mistake costs days. fork/exec is planned in
-`docs/FORK-AND-JOBS.md`, phases 5 to 8.
+state machine, where a quiet mistake costs days. fork and exec are built
+(`docs/FORK-AND-JOBS.md`); copy-on-write, its phase 8, was measured and
+is not worth it yet.

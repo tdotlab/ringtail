@@ -1,9 +1,9 @@
 # Plan: job control, then fork and exec
 
 A design for two items in `TODO.md` ("Job control" under "Keep for Opus
-on high", and "fork/exec" at the end). Phases 1 to 4, job control, are
-built, as described below where they differ from the first draft;
-phases 5 to 8, fork and exec, are not.
+on high", and "fork/exec" at the end). Phases 1 to 7 are built, as
+described below where they differ from the first draft; phase 8,
+copy-on-write, was measured and left for later (see there).
 It was written against `ed641ba` and checked against the code then; read
 the files it names again before starting a phase, since line-level details
 drift. "What there is now" describes the code before phase 1.
@@ -284,6 +284,10 @@ the other side; a descriptor's offset is shared; shared memory is shared;
 the child's exit status reaches the parent; 500 forks in a loop leave the
 frame count where it started; fork with each job flag.
 
+As built: as above, with `SYS_FORK` 75. The child is held, like a
+spawned one, until the job and terminal flags are done. `forktest` has
+the checks listed, mutation-checked.
+
 ## Phase 6: exec and close-on-exec
 
 `SYS_EXEC(path, argv)`: replace the calling task's program, keeping its
@@ -322,6 +326,16 @@ second program's status); a failed exec leaves the program running;
 close-on-exec descriptors are closed and the rest are not; a handler is
 reset and an ignored signal stays ignored.
 
+As built: `SYS_EXEC` 76, `SYS_FDFLAGS` 77, `O_CLOEXEC` 0x80000 and
+`FD_CLOEXEC` 1. `loader_exec` builds the image and `task_exec` (in
+`task.c`) does everything past the point of no return. The shell reads a
+script whole before running it, so it holds no script descriptor to
+mark; the descriptors it saves for redirections (10 to 15) are marked
+when its `exec` builtin runs, and a forked stage closes 3 and up after
+setting up 0 to 2. `exectest` also checks bad pointers, E2BIG, and that
+a failed exec leaves nothing behind for the next one. No environment was
+added.
+
 ## Phase 7: the shell on fork
 
 `spawn_shell` and `spawn_records` (the fd3 records that rebuild the
@@ -340,6 +354,17 @@ must all pass unchanged. Add a stress case (`for i in $(seq 200); do
 ESRCH. If that case fails, the fix is a bigger ring or per-parent
 retention, not a workaround in the shell.
 
+As built: `fork_shell` in `shcore.c` forks through `shos_fork` (which
+takes the same job flags `spawn_prog` does) and gives the child what a
+fresh shell had: not interactive, no loops, no capture, no jobs, every
+signal at the default with none blocked, and only descriptors 0 to 2.
+Subshells, `$(...)` that is not a plain program, pipeline stages the
+shell runs, `&` lists and the writer of a big here-document all use it.
+`exec` is a builtin that replaces the shell (a script goes to a fresh
+`saklas`); one that fails ends a script with 126 or 127 and leaves the
+prompt standing, as bash does. The records and `sh -S` are gone. The
+stress case passes with the 64-slot ring as it is.
+
 ## Phase 8, only if measured: copy-on-write
 
 If eager copying shows up (the lock held too long, or memory doubled by a
@@ -351,6 +376,16 @@ a software PTE bit, and a write-fault path in `user_exception` before
 in ring 0, and `page_ok` in `usermem.c` treats a read-only page as
 unwritable and returns EFAULT. Both have to break the copy first, or
 `read()` into a buffer after a fork fails for no reason anyone can see.
+
+As measured (2026-12-14; QEMU without KVM, two CPUs, best of three runs
+of 100): `(true)` took 39 ms a time when a subshell was a fresh `sh -S`
+and 10.7 ms as a fork, against 5.4 ms to start a small program
+(`exectest nop`); `x=$(:; echo hi)` went from 43 ms to 20 ms. A fork of
+the shell costs about two small program starts, so copy-on-write would
+save a few milliseconds a subshell. It waits for a big program that
+forks, or a lock held too long, to show up. Unverified: the 10 ms that
+`$( )` adds over `( )` matches one timer tick (100 Hz) spent waiting on
+the pipe, not the copy.
 
 ## Phases and models
 

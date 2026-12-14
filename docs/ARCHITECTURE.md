@@ -218,7 +218,20 @@ to 2 are its parent's 0 to 2, or the ones the spawn options name, plus an
 optional fourth (`SPAWN_FD3`). They are the same open files, with a
 shared offset (`file.c`). It also gets its parent's directory and terminal.
 `SPAWN_FOREGROUND` gives it the terminal before its first instruction.
-There is no `fork`.
+
+**fork and exec.** `sys_fork` → `task_fork` (`kernel/task.c`) copies the
+caller whole, under the big lock: `as_clone` (`arch/x86_64/paging.c`) copies every
+user page into a new frame (a `PTE_SHARED` page is mapped, not copied),
+`files_fork` (`fs/file.c`) takes a reference on each open file and the
+close-on-exec marks, `shm_task_fork` maps the same segments. The child's
+kernel stack gets a copy of the caller's syscall frame with `rax` 0, and
+its first switch lands in `fork_return` (`isr.asm`), which leaves through
+`isr_return` like an interrupt. There is no copy-on-write. `sys_exec` →
+`loader_exec` builds the new image into a fresh page table first, so a
+failure leaves the caller as it was; then `task_exec` switches CR3, frees
+the old address space, and `files_exec` closes the close-on-exec
+descriptors, and the syscall frame is rewritten to start the new program
+(`arch_exec_frame`).
 
 **A key press.** The keyboard interrupt (`drivers/keyboard.c`) turns the
 scancode into a key with `lib/keymap.c` and gives it to the console's tty
@@ -279,6 +292,7 @@ with `tk.c`. pleroma never waits on a client: a full queue drops events.
 | a system call | `kernel/syscall.c`, `ringtail/abi.h`, `programs/lib/ulib.*` | a program in `tests/programs`, `fuzz.c` |
 | signals | `kernel/signal.c`, `arch/x86_64/sigframe.c`; sending, stop and continue, orphaned jobs and `waitpid`: `send`, `task_stop`, `orphan_jobs`, `task_wait` in `task.c`; the restart in `interrupt_dispatch` | `sigtest`, `stoptest`, `sysregs`, `killjob` |
 | program loading | `kernel/loader.c`, `programs/user.ld`, `crt0.c` | `qemu_test.py` (`badptr`, `bss`, `stack`, `crash`) |
+| fork, exec, close-on-exec | `task_fork`/`task_exec` in `kernel/task.c`, `as_clone` in `arch/x86_64/paging.c`, `files_fork`/`files_exec` in `fs/file.c`, `loader_exec`, `fork_return` in `isr.asm` | `forktest`, `exectest` |
 | the filesystem | `fs/diskfs.c`, `fs/file.c` | `test_heap_diskfs`, then `fsck.fat` and mtools in `qemu_test.py` |
 | the disk driver | `drivers/ata.c` | `test_ata`, and the slow and failing disks in `qemu_test.py` |
 | terminals, ptys, line editing in the kernel | `drivers/tty.c`, `console.c`, `lib/vt.c` | `test_vt`, `ptytest`, `rawkeys`, `ansi` |
@@ -289,7 +303,7 @@ with `tk.c`. pleroma never waits on a client: a full queue drops events.
 | barb, the coding agent | the barb repository's C version (`c/src/core`, `c/src/ringtail`), then its `c/tools/to_ringtail.sh`; `vendor/barb` here is a copy | `barb_tests` in `qemu_test.py`; the core's own tests in the barb repository |
 | fetch -d, -H, -e, -t | `programs/net/fetch.c` | `post_tests` in `qemu_test.py` |
 | TLS, certificates, crypto | `programs/lib/tls.c`, `x509.c`, `sig.c`, `aesgcm.c`, `chachapoly.c`, `x25519.c` | `test_tls`, `test_x509`, `test_sig`, `test_crypto` (`gen_*` scripts make the cases) |
-| the shell language | `programs/lib/shcore.c`, `sh.h` | `test_sh` (cases from `gen_sh_cases.py`, run against dash and bash) |
+| the shell language | `programs/lib/shcore.c`, `sh.h`; subshells fork in `fork_shell`, through `shos_fork` | `test_sh` (cases from `gen_sh_cases.py`, run against dash and bash); the script block in `qemu_test.py` |
 | the shell at the console (editing, Tab, history, built-ins) | `programs/apps/saklas.c` | `qemu_test.py` |
 | a text tool | `programs/text/<tool>.c` and its core if it has one | `gen_text_cases.py` → `text_cases.py`, recorded from GNU |
 | the window server | `programs/apps/pleroma.c`, `lib/wm.c`, `lib/wsys.h` | `test_wm`, `wintest` |
@@ -355,9 +369,8 @@ lists the rest.
   from the line register, since there is no AML to read `_PRT`. This is
   right on QEMU but not on every real board.
 - One disk, polled, FAT16. The e1000 is the only network card.
-- `spawn` instead of `fork`/`exec`, and no environment for programs
-  (`docs/FORK-AND-JOBS.md`). Job control works without fork, because the
-  shell's jobs are spawned programs and copies of itself.
+- `fork` copies eagerly, with the big lock held, and there is no
+  environment for programs (`docs/FORK-AND-JOBS.md`).
 - One program owns the display at a time. Under pleroma that program is
   pleroma.
 - Everything has been run under QEMU. Real hardware is untested.
