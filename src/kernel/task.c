@@ -331,6 +331,31 @@ int task_fork(const struct regs* r, int job, int held) {
     return task_start(t, held);
 }
 
+void task_exec(const char* name, uintptr_t pd, uintptr_t ip, uintptr_t sp, uintptr_t brk, struct regs* r) {
+    task_t* t = current;
+    // What lives in the old address space goes while it is still the
+    // one loaded: shared memory unmaps itself from it.
+    gfx_task_exit(t->id);
+    shm_task_exit(t);
+    uintptr_t old = t->cr3;
+    uint32_t f = irq_save();
+    t->cr3 = pd;
+    write_cr3(pd);
+    irq_restore(f);
+    as_destroy(old);  // no CPU has it loaded: only this task used it
+    files_exec(t);
+    t->brk_start = t->brk = brk;
+    strlcpy(t->name, name, TASK_NAME_MAX);
+    // Handlers were addresses in the old image. Ignoring needs none.
+    for (int i = 0; i < NSIG; i++) {
+        sighandler_t h = t->sig_action[i].handler == SIG_IGN ? SIG_IGN : SIG_DFL;
+        t->sig_action[i] = (sigaction_t){ h, 0, 0, 0 };
+    }
+    t->fpu = fpu_clean;
+    fpu_restore(&fpu_clean);
+    arch_exec_frame(r, ip, sp);
+}
+
 void task_release(int id) {
     uint32_t f = irq_save();
     task_t* t = task_find(id);

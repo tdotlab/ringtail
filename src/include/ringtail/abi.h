@@ -84,7 +84,9 @@
 #define SYS_PTY_OPEN    73  // (int fds[2], const tty_size_t*) -> 0; a pty: fds[0] its master, fds[1] the terminal
 #define SYS_WAITPID     74  // (task id or -job, int* status, WAIT_*) -> WAITED_*, or 0 (WAIT_NOHANG, nothing yet); see below
 #define SYS_FORK        75  // (SPAWN_* flags, job)     -> the child's id; 0 in the child; see below
-#define NUM_SYSCALLS    76
+#define SYS_EXEC        76  // (path, argv)                -> does not return; on an error, the error
+#define SYS_FDFLAGS     77  // (fd, FD_* flags, or -1 to only ask) -> the flags before
+#define NUM_SYSCALLS    78
 
 // Signals, numbered as on Linux. Each has a default action: most end
 // the program, which then reports EXIT_SIGNAL(sig); SIGCHLD and
@@ -207,12 +209,21 @@ typedef struct { int flags, job; int fd[3]; int fd3; } spawn_opts_t;
 #define SPAWN_FDS 4  // descriptors a child can be handed: 0-2 and 3
 
 // SYS_FORK makes a copy of the caller: its own copy of the memory, and
-// the same open files (offsets shared), shared memory, directory,
+// the same open files (offsets and close-on-exec marks), shared memory, directory,
 // terminal, signal actions and mask, with no signal pending. Both go on
 // from the call, the child with 0, the caller with the child's id. The
 // child's job is as SYS_SPAWN's flags say (SPAWN_NEW_JOB, SPAWN_JOIN
 // with job, SPAWN_FOREGROUND; the rest are -EINVAL); with none it is
 // the caller's.
+
+// SYS_EXEC replaces the caller's program with another, found as
+// SYS_SPAWN finds it and given argv the same way. The task stays: its
+// id, job, parent, open descriptors (but those marked close-on-exec),
+// directory, terminal, signal mask and pending signals. The rest is
+// new: memory, heap, FPU state, and signal handlers, which become
+// SIG_DFL (an ignored signal stays ignored). Shared memory is let go.
+// The new image is built before the old one goes, so on an error the
+// caller goes on as it was, with the error.
 
 // SYS_TTY_FG: the foreground job may hand the terminal to a job it
 // started. Once that job has no live tasks, the job that handed it
@@ -300,6 +311,9 @@ typedef struct { unsigned year, month, day, hour, min, sec; } rtc_time_t;
 #define O_EXCL   0x0080     // with O_CREAT: fail with EEXIST if it exists
 #define O_TRUNC  0x0200
 #define O_APPEND 0x0400
+#define O_CLOEXEC 0x80000   // the descriptor closes at SYS_EXEC
+
+#define FD_CLOEXEC 1        // SYS_FDFLAGS: as O_CLOEXEC, for an open descriptor; dup2's copy has none
 
 #define SEEK_SET 0
 #define SEEK_CUR 1

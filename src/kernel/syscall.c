@@ -568,6 +568,32 @@ static long sys_list(uintptr_t index, uintptr_t ubuf, uintptr_t size) {
 // all, NULL-terminated. A NULL argv means just the program name.
 #define SPAWN_ARGS_BYTES 3072
 
+// Copies argv in: the strings into strings, pointers to them into
+// argv, their count into *argc. 0, -EFAULT, -E2BIG, or -EINVAL for none.
+static int copy_args(const char* name, uintptr_t uargv, char* strings, const char* argv[ARGV_MAX], int* argc) {
+    uint32_t used = 0;
+    int n = 0;
+    if (!uargv) argv[n++] = name;
+    while (uargv) {
+        uintptr_t up;
+        if (copy_from_user(&up, (const void*)(uargv + (uintptr_t)n * sizeof up), sizeof up)) return -EFAULT;
+        if (!up) break;
+        if (n == ARGV_MAX) return -E2BIG;
+        int len = strncpy_from_user(strings + used, (const char*)up, SPAWN_ARGS_BYTES - used);
+        if (len == -ENAMETOOLONG) return -E2BIG;
+        if (len < 0) return len;
+        argv[n++] = strings + used;
+        used += (uint32_t)len + 1;
+    }
+    *argc = n;
+    return n ? 0 : -EINVAL;
+}
+
+// A bare name is a program in the root; a path is taken as it is.
+static int program_dir(const char* name) {
+    return strchr(name, '/') ? file_cwd() : DISKFS_ROOT;
+}
+
 static int spawn_job(const spawn_opts_t* o) {
     if (o->flags & ~(SPAWN_NEW_JOB | SPAWN_JOIN | SPAWN_FOREGROUND | SPAWN_FD3)) return -EINVAL;
     if ((o->flags & (SPAWN_NEW_JOB | SPAWN_JOIN)) == (SPAWN_NEW_JOB | SPAWN_JOIN)) return -EINVAL;
@@ -629,23 +655,9 @@ static long sys_spawn(uintptr_t uname, uintptr_t uargv, uintptr_t uopts) {
     char* strings = kmalloc(SPAWN_ARGS_BYTES);
     if (!strings) return -ENOMEM;
     const char* argv[ARGV_MAX];
-    int argc = 0, r = 0;
-    uint32_t used = 0;
-    if (!uargv) argv[argc++] = name;
-    while (uargv) {
-        uintptr_t up;
-        if (copy_from_user(&up, (const void*)(uargv + (uintptr_t)argc * sizeof up), sizeof up)) { r = -EFAULT; break; }
-        if (!up) break;
-        if (argc == ARGV_MAX) { r = -E2BIG; break; }
-        int len = strncpy_from_user(strings + used, (const char*)up, SPAWN_ARGS_BYTES - used);
-        if (len == -ENAMETOOLONG) { r = -E2BIG; break; }
-        if (len < 0) { r = len; break; }
-        argv[argc++] = strings + used;
-        used += (uint32_t)len + 1;
-    }
-    if (!r && argc == 0) r = -EINVAL;
-    // A bare name is a program in the root; a path is taken as it is.
-    int at = strchr(name, '/') ? file_cwd() : DISKFS_ROOT;
+    int argc = 0;
+    int r = copy_args(name, uargv, strings, argv, &argc);
+    int at = program_dir(name);
     struct tty* tty = 0;
     int claim = 0;
     if (!r) r = child_terminal(o.flags, job, std[0], &tty, &claim);
@@ -670,6 +682,26 @@ static long sys_fork_regs(regs_t* regs) {
     r = task_fork(regs, job, fg);
     if (r > 0 && fg) r = child_foreground(tty, claim, job, r);
     return r;
+}
+
+static long sys_exec_regs(regs_t* regs) {
+    if (!current->user) return -EPERM;
+    char name[PATH_MAX];
+    int n = copy_path(name, SYSCALL_ARG0(regs));
+    if (n < 0) return n;
+    char* strings = kmalloc(SPAWN_ARGS_BYTES);
+    if (!strings) return -ENOMEM;
+    const char* argv[ARGV_MAX];
+    int argc = 0;
+    int r = copy_args(name, SYSCALL_ARG1(regs), strings, argv, &argc);
+    if (!r) r = loader_exec(program_dir(name), name, argc, argv, regs);
+    kfree(strings);
+    return r;
+}
+
+static long sys_fdflags(uintptr_t fd, uintptr_t flags, uintptr_t c) {
+    (void)c;
+    return file_fdflags((int)fd, (int)flags);
 }
 
 static long sys_tty_fg(uintptr_t job, uintptr_t b, uintptr_t c) {
@@ -866,6 +898,7 @@ static const syscall_fn table[NUM_SYSCALLS] = {
     [SYS_CHAN_LISTEN] = sys_chan_listen,
     [SYS_CHAN_CONNECT] = sys_chan_connect,
     [SYS_PTY_OPEN] = sys_pty_open,
+    [SYS_FDFLAGS] = sys_fdflags,
 };
 
 void syscall_handle(regs_t* r) {
@@ -876,6 +909,11 @@ void syscall_handle(regs_t* r) {
     }
     if (n == SYS_FORK) {  // copies the frame
         SYSCALL_RET(r) = (uintptr_t)sys_fork_regs(r);
+        return;
+    }
+    if (n == SYS_EXEC) {  // sets the whole frame when it works
+        long e = sys_exec_regs(r);
+        if (e) SYSCALL_RET(r) = (uintptr_t)e;
         return;
     }
     if (n >= NUM_SYSCALLS || !table[n]) {

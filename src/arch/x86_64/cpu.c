@@ -84,6 +84,18 @@ uintptr_t arch_fork_stack(uintptr_t top, const regs_t* r) {
     return (uintptr_t)sp;
 }
 
+void arch_exec_frame(regs_t* r, uintptr_t ip, uintptr_t sp) {
+    uint64_t cs = r->cs, ss = r->ss, vector = r->vector;
+    memset(r, 0, sizeof *r);
+    r->vector = vector;
+    r->cs = cs;
+    r->ss = ss;
+    r->rip = ip;
+    r->rsp = sp;
+    r->rflags = 0x202;  // IF, and the bit that is always set
+    // rcx is not rip, so the way out is iretq, which loads all of this.
+}
+
 void fpu_enable(void) {
     uintptr_t cr0 = read_cr0();
     cr0 &= ~(uintptr_t)(1u << 2);  // EM: no emulation

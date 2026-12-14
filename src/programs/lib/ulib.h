@@ -84,6 +84,8 @@ static inline int sys_join(int id) { return SC1(SYS_JOIN, id); }
 // a WAITED_*, 0 for WAIT_NOHANG with nothing yet, or -errno.
 static inline int sys_waitpid(int id, int* status, int flags) { return SC3(SYS_WAITPID, id, status, flags); }
 static inline int sys_fork(int flags, int job) { return SC2(SYS_FORK, flags, job); }
+static inline int sys_exec(const char* name, const char* const* argv) { return SC2(SYS_EXEC, name, argv); }
+static inline int sys_fdflags(int fd, int flags) { return SC2(SYS_FDFLAGS, fd, flags); }
 static inline int sys_getpid(void) { return SC0(SYS_GETPID); }
 static inline uint32_t sys_ticks(void) { return (uint32_t)SC0(SYS_TICKS); }
 

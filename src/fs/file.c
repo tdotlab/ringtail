@@ -113,6 +113,7 @@ void files_fork(task_t* child, task_t* parent) {
     diskfs_ref(child->cwd);
     for (int i = 0; i < MAX_FDS; i++)
         child->fds[i] = parent->fds[i] ? ofile_get(parent->fds[i]) : 0;
+    child->fd_cloexec = parent->fd_cloexec;
     child->tty = parent->tty;
     tty_ref(child->tty);
 }
@@ -123,11 +124,24 @@ void files_close_all(task_t* t) {
         t->fds[i] = 0;
         if (f) ofile_put(f);
     }
+    t->fd_cloexec = 0;
     diskfs_unref(t->cwd);
     t->cwd = DISKFS_ROOT;
     struct tty* tty = t->tty;
     t->tty = 0;
     tty_unref(tty);
+}
+
+_Static_assert(MAX_FDS <= 32, "fd_cloexec has a bit per descriptor");
+
+void files_exec(task_t* t) {
+    for (int i = 0; i < MAX_FDS; i++) {
+        if (!(t->fd_cloexec & 1u << i)) continue;
+        ofile_t* f = t->fds[i];
+        t->fds[i] = 0;
+        if (f) ofile_put(f);
+    }
+    t->fd_cloexec = 0;
 }
 
 int file_cwd(void) { return current->cwd; }
@@ -151,7 +165,17 @@ static ofile_t* get_fd(int fd) {
     return current->fds[fd];
 }
 
+static int open_fd(const char* uname, int flags);
+
+// O_CLOEXEC is the descriptor's, not the open file's: it is taken off
+// here and kept as the descriptor's mark.
 int file_open(const char* uname, int flags) {
+    int fd = open_fd(uname, flags & ~O_CLOEXEC);
+    if (fd >= 0 && (flags & O_CLOEXEC)) current->fd_cloexec |= 1u << fd;
+    return fd;
+}
+
+static int open_fd(const char* uname, int flags) {
     char name[PATH_MAX];
     int n = strncpy_from_user(name, uname, sizeof name);
     if (n < 0) return n;
@@ -206,6 +230,7 @@ int file_close(int fd) {
     ofile_t* f = get_fd(fd);
     if (!f) return -EBADF;
     current->fds[fd] = 0;
+    current->fd_cloexec &= ~(1u << fd);
     ofile_put(f);
     return 0;
 }
@@ -477,8 +502,19 @@ int file_dup2(int oldfd, int newfd) {
     if (oldfd == newfd) return newfd;
     ofile_t* old = current->fds[newfd];
     current->fds[newfd] = ofile_get(f);  // before the put, in case both are the same
+    current->fd_cloexec &= ~(1u << newfd);
     if (old) ofile_put(old);
     return newfd;
+}
+
+int file_fdflags(int fd, int flags) {
+    if (!get_fd(fd)) return -EBADF;
+    if (flags != -1 && (flags & ~FD_CLOEXEC)) return -EINVAL;
+    int old = current->fd_cloexec & 1u << fd ? FD_CLOEXEC : 0;
+    if (flags == -1) return old;
+    if (flags & FD_CLOEXEC) current->fd_cloexec |= 1u << fd;
+    else current->fd_cloexec &= ~(1u << fd);
+    return old;
 }
 
 static int terminal_read(struct tty* t, void* ubuf, uint32_t len) {

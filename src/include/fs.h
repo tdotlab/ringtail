@@ -120,8 +120,10 @@ void files_close_all(struct task* t);
 // and its parent share the offset.
 void files_inherit(struct task* child, struct task* parent, const int std[SPAWN_FDS]);
 // A forked child: every descriptor a copy of parent's (the same open
-// files), and its directory and terminal.
+// files, the same close-on-exec marks), and its directory and terminal.
 void files_fork(struct task* child, struct task* parent);
+// At exec: close the descriptors marked close-on-exec.
+void files_exec(struct task* t);
 int file_fd_ok(int fd);  // fd is open in the current task
 // These operate on the current task and take user pointers.
 int file_open(const char* uname, int flags);
@@ -133,7 +135,8 @@ int file_pipe(int* ufds);            // ufds[0] reads, ufds[1] writes
 int file_pty(int* ufds, const tty_size_t* usize);  // SYS_PTY_OPEN
 struct tty* file_tty_of(int fd);     // the terminal fd is, or 0
 int file_tty_size(int fd, int* cols, int* rows);
-int file_dup2(int oldfd, int newfd); // newfd becomes a copy of oldfd
+int file_dup2(int oldfd, int newfd); // newfd becomes a copy of oldfd, unmarked
+int file_fdflags(int fd, int flags); // SYS_FDFLAGS: the FD_* flags before; -1 only asks
 int file_socket(int type);           // a new socket's descriptor, TCP or UDP
 // The socket behind fd: 0 with *s set, -EBADF, -ENOTSOCK, or
 // -EOPNOTSUPP for a socket of the other kind.

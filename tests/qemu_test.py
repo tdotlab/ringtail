@@ -835,7 +835,7 @@ def tests(m, t):
     t.check("and the new shell works", "0.28.0" in out, out)
 
     for prog in ["badptr", "kptr", "filedemo", "seekdemo", "listdemo", "bss", "stack", "heaptest", "pipetest", "fgspawn", "fdshare", "sigtest",
-                 "udptest", "tcptest", "rndtest", "sysregs", "shmtest", "chantest", "ptytest", "killjob", "stoptest", "forktest"]:
+                 "udptest", "tcptest", "rndtest", "sysregs", "shmtest", "chantest", "ptytest", "killjob", "stoptest", "forktest", "exectest"]:
         out = m.run("run " + prog, timeout=30)
         t.check(f"{prog} self-checks pass", f"{prog}: all" in out and "FAIL" not in out, out)
     out = m.run("run nullds")

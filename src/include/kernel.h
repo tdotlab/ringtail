@@ -100,6 +100,10 @@ void syscall_handle(struct regs* r);
 #define ARGV_MAX 64
 // held: the task waits for task_release before it runs.
 int loader_spawn(int at, const char* path, int argc, const char* const* argv, int job, const int std[SPAWN_FDS], int held);
+// The current task becomes the program (SYS_EXEC): 0 with regs, its
+// system call frame, set to start it, or -errno with nothing changed.
+struct regs;
+int loader_exec(int at, const char* path, int argc, const char* const* argv, struct regs* regs);
 
 // SYS_KINFO's reports (kinfo.c): 0, or -EINVAL for an unknown one.
 int kinfo_format(int what, sbuf_t* sb);

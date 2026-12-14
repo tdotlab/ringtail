@@ -1,5 +1,6 @@
 // Program loader: reads a static 64-bit x86_64 ELF executable from
-// the disk into a fresh address space and starts it as a user task.
+// the disk into a fresh address space and starts it as a user task,
+// or (loader_exec) puts it in place of the current task's program.
 //
 // The file is untrusted. Every header field is checked before use,
 // segments must lie inside the user image range, and file offsets
@@ -152,4 +153,23 @@ int loader_spawn(int at, const char* path, int argc, const char* const* argv, in
 out:
     diskfs_unref(node);
     return r;
+}
+
+// The current task becomes the program at path (SYS_EXEC). The new
+// image is built first, so an error leaves the caller as it was.
+int loader_exec(int at, const char* path, int argc, const char* const* argv, struct regs* regs) {
+    if (argc < 1 || argc > ARGV_MAX) return -E2BIG;
+    int node = diskfs_lookup(at, path);
+    if (node < 0) return node;
+    uintptr_t entry = 0, sp = 0, end = 0;
+    uintptr_t pd = as_create();
+    int r = pd ? load_image(node, pd, &entry, &end) : -ENOMEM;
+    if (!r) r = setup_stack(pd, argc, argv, &sp);
+    diskfs_unref(node);
+    if (r) {
+        if (pd) as_destroy(pd);
+        return r;
+    }
+    task_exec(argv[0], pd, entry, sp, end, regs);
+    return 0;
 }

@@ -60,6 +60,7 @@ typedef struct task {
 
     char name[TASK_NAME_MAX];
     ofile_t* fds[MAX_FDS];  // 0 where closed
+    uint32_t fd_cloexec;   // a bit per descriptor: closed by exec (FD_CLOEXEC)
     int cwd;               // current directory, a diskfs node (0 is the root)
     struct tty* tty;       // the controlling terminal; 0 is the console (tty.h)
     fpu_state_t fpu;       // floating-point registers, saved on every switch
@@ -85,6 +86,9 @@ uintptr_t arch_task_stack(uintptr_t top, void (*entry)(void));
 // that returns into it (arch/<arch>/cpu.c, isr.asm).
 struct regs;
 uintptr_t arch_fork_stack(uintptr_t top, const struct regs* r);
+// The frame r as a new program's first: every register 0 but the
+// segments, rip ip, rsp sp, interrupts on (arch/<arch>/cpu.c).
+void arch_exec_frame(struct regs* r, uintptr_t ip, uintptr_t sp);
 int task_create_kernel(const char* name, void (*entry)(void*), void* arg);
 // Takes ownership of pd. The task starts in ring 3 at ip with the
 // given user stack pointer; its heap starts empty at brk. Job 0 makes
@@ -102,6 +106,13 @@ int task_create_user(const char* name, uintptr_t pd, uintptr_t ip, uintptr_t sp,
 // pending. It goes in job job (0: a new one it leads) and is held, as
 // task_create_user's are, when held is set.
 int task_fork(const struct regs* r, int job, int held);
+// The current task becomes a new program (SYS_EXEC): pd, which it
+// takes, replaces its address space; r, its system call frame,
+// returns to ip with stack sp. Descriptors marked close-on-exec
+// close, handlers go back to SIG_DFL but for SIG_IGN, the FPU is
+// reset, shared memory and the display are let go. The rest of the
+// task stays.
+void task_exec(const char* name, uintptr_t pd, uintptr_t ip, uintptr_t sp, uintptr_t brk, struct regs* r);
 void task_release(int id);
 void task_exit(int status) __attribute__((noreturn));
 
