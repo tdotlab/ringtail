@@ -308,6 +308,29 @@ int task_create_user(const char* name, uintptr_t pd, uintptr_t ip, uintptr_t sp,
     return task_start(t, held);
 }
 
+int task_fork(const struct regs* r, int job, int held) {
+    task_t* p = current;
+    task_t* t = task_alloc(p->name);
+    if (!t) return -ENOMEM;
+    t->cr3 = as_clone(p->cr3);
+    if (!t->cr3) {
+        kfree(t->kstack);
+        kfree(t);
+        return -ENOMEM;
+    }
+    t->ksp = arch_fork_stack(t->kstack_top, r);
+    t->user = 1;
+    t->job = job;
+    t->brk_start = p->brk_start;
+    t->brk = p->brk;
+    t->sig_blocked = p->sig_blocked;
+    memcpy(t->sig_action, p->sig_action, sizeof t->sig_action);
+    fpu_save(&t->fpu);  // the registers as they are now, not at the last switch
+    shm_task_fork(t, p);
+    files_fork(t, p);
+    return task_start(t, held);
+}
+
 void task_release(int id) {
     uint32_t f = irq_save();
     task_t* t = task_find(id);

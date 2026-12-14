@@ -127,6 +127,9 @@ void as_destroy(uintptr_t pd);
 // widened when writable is set. Returns the frame or 0 when out of
 // memory.
 uintptr_t as_map(uintptr_t pd, uintptr_t va, int writable);
+// A copy of the user half, for fork: private pages copied, shared
+// memory pages mapped to the same frames. 0 when out of memory.
+uintptr_t as_clone(uintptr_t pd);
 // Frame backing va, or 0 when it is not mapped.
 uintptr_t as_lookup(uintptr_t pd, uintptr_t va, int* writable);
 // Count of user pages mapped, for the task list.
@@ -144,6 +147,7 @@ struct task;
 long shm_new(uint32_t size, shm_info_t* info);   // for the current task
 long shm_map(uint32_t id, shm_info_t* info);
 long shm_unmap(uintptr_t addr);
+void shm_task_fork(struct task* child, const struct task* parent);  // the same mappings, counted
 void shm_task_exit(struct task* t);  // lets go of everything t has mapped
 
 // Called for a page fault taken in user mode. Returns 1 if the

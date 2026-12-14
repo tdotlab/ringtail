@@ -72,6 +72,18 @@ uintptr_t arch_task_stack(uintptr_t top, void (*entry)(void)) {
     return (uintptr_t)sp;
 }
 
+extern void fork_return(void);
+
+uintptr_t arch_fork_stack(uintptr_t top, const regs_t* r) {
+    regs_t* frame = (regs_t*)top - 1;  // where a call from ring 3 puts it
+    *frame = *r;
+    frame->rax = 0;                    // fork returns 0 in the child
+    uintptr_t* sp = (uintptr_t*)frame;
+    *--sp = (uintptr_t)fork_return;    // switch_to returns here, rsp at the frame
+    for (int i = 0; i < 6; i++) *--sp = 0;
+    return (uintptr_t)sp;
+}
+
 void fpu_enable(void) {
     uintptr_t cr0 = read_cr0();
     cr0 &= ~(uintptr_t)(1u << 2);  // EM: no emulation

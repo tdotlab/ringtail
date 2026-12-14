@@ -119,6 +119,9 @@ void files_close_all(struct task* t);
 // std[3] as its 3 unless that is -1: the same open files, so a child
 // and its parent share the offset.
 void files_inherit(struct task* child, struct task* parent, const int std[SPAWN_FDS]);
+// A forked child: every descriptor a copy of parent's (the same open
+// files), and its directory and terminal.
+void files_fork(struct task* child, struct task* parent);
 int file_fd_ok(int fd);  // fd is open in the current task
 // These operate on the current task and take user pointers.
 int file_open(const char* uname, int flags);

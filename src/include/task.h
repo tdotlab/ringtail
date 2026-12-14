@@ -80,6 +80,11 @@ void fpu_init(void);
 // pops a zeroed frame and returns into entry. Returns the saved stack
 // pointer (arch/<arch>/cpu.c).
 uintptr_t arch_task_stack(uintptr_t top, void (*entry)(void));
+// A forked child's kernel stack: a copy of the parent's system call
+// frame r at the top, with rax 0, and under it a frame for switch_to
+// that returns into it (arch/<arch>/cpu.c, isr.asm).
+struct regs;
+uintptr_t arch_fork_stack(uintptr_t top, const struct regs* r);
 int task_create_kernel(const char* name, void (*entry)(void*), void* arg);
 // Takes ownership of pd. The task starts in ring 3 at ip with the
 // given user stack pointer; its heap starts empty at brk. Job 0 makes
@@ -90,6 +95,13 @@ int task_create_kernel(const char* name, void (*entry)(void*), void* arg);
 // which it would otherwise race to read.
 int task_create_user(const char* name, uintptr_t pd, uintptr_t ip, uintptr_t sp,
                      uintptr_t brk, int job, const int std[SPAWN_FDS], int held);
+// SYS_FORK: a copy of the current user task, which returns from the
+// system call frame r with 0 where the parent gets the child's id. The
+// copy has its own memory (as_clone) and the same open files, shared
+// memory, directory, terminal, signal actions and mask; nothing
+// pending. It goes in job job (0: a new one it leads) and is held, as
+// task_create_user's are, when held is set.
+int task_fork(const struct regs* r, int job, int held);
 void task_release(int id);
 void task_exit(int status) __attribute__((noreturn));
 

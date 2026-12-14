@@ -108,6 +108,15 @@ void files_inherit(task_t* child, task_t* parent, const int std[SPAWN_FDS]) {
     }
 }
 
+void files_fork(task_t* child, task_t* parent) {
+    child->cwd = parent->cwd;
+    diskfs_ref(child->cwd);
+    for (int i = 0; i < MAX_FDS; i++)
+        child->fds[i] = parent->fds[i] ? ofile_get(parent->fds[i]) : 0;
+    child->tty = parent->tty;
+    tty_ref(child->tty);
+}
+
 void files_close_all(task_t* t) {
     for (int i = 0; i < MAX_FDS; i++) {
         ofile_t* f = t->fds[i];

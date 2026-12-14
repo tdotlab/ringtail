@@ -576,6 +576,33 @@ static int spawn_job(const spawn_opts_t* o) {
     return current->job;
 }
 
+// The terminal a new child (spawned or forked) gets: its standard
+// input's, if that is one (stdin, the caller's descriptor it gets as
+// 0), or ours. With SPAWN_FOREGROUND, only the terminal's owner can
+// pass it on, but a pty that no live job has goes to whoever starts
+// one on it (*claim).
+static int child_terminal(int flags, int job, int in_fd, struct tty** tty, int* claim) {
+    *tty = file_tty_of(in_fd);
+    if (!*tty) *tty = tty_current();
+    *claim = 0;
+    if (!(flags & SPAWN_FOREGROUND)) return 0;
+    *claim = current->job != tty_foreground(*tty) && tty_unowned(*tty);
+    if (!*claim && current->job != tty_foreground(*tty)) return -EPERM;
+    if (*claim && job) return -EPERM;  // it goes to a new job, not to one of ours
+    return 0;
+}
+
+// The child r, held, gets the terminal before its first instruction,
+// then runs.
+static int child_foreground(struct tty* tty, int claim, int job, int r) {
+    int h = 0;
+    if (claim) tty_set_foreground(tty, r);
+    else h = tty_handover(tty, job ? job : r);
+    if (h) task_signal(r, SIGKILL);  // never ran; it ends at once
+    task_release(r);
+    return h ? h : r;
+}
+
 static long sys_spawn(uintptr_t uname, uintptr_t uargv, uintptr_t uopts) {
     char name[PATH_MAX];
     int n = copy_path(name, uname);
@@ -619,26 +646,29 @@ static long sys_spawn(uintptr_t uname, uintptr_t uargv, uintptr_t uopts) {
     if (!r && argc == 0) r = -EINVAL;
     // A bare name is a program in the root; a path is taken as it is.
     int at = strchr(name, '/') ? file_cwd() : DISKFS_ROOT;
-    // The child's terminal: its standard input's, if that is one, or
-    // ours. Only the terminal's owner can pass it on, but a pty that no
-    // live job has goes to whoever starts one on it.
-    struct tty* tty = file_tty_of(std[0]);
-    if (!tty) tty = tty_current();
+    struct tty* tty = 0;
+    int claim = 0;
+    if (!r) r = child_terminal(o.flags, job, std[0], &tty, &claim);
     int fg = (o.flags & SPAWN_FOREGROUND) != 0;
-    int claim = fg && current->job != tty_foreground(tty) && tty_unowned(tty);
-    if (!r && fg && !claim && current->job != tty_foreground(tty)) r = -EPERM;
-    if (!r && claim && job) r = -EPERM;  // it goes to a new job, not to one of ours
     if (!r) r = loader_spawn(at, name, argc, argv, job, std, fg);
     kfree(strings);
-    if (r > 0 && fg) {
-        // The child gets the terminal before its first instruction.
-        int h = 0;
-        if (claim) tty_set_foreground(tty, r);
-        else h = tty_handover(tty, job ? job : r);
-        if (h) task_signal(r, SIGKILL);  // never ran; it ends at once
-        task_release(r);
-        if (h) r = h;
-    }
+    if (r > 0 && fg) r = child_foreground(tty, claim, job, r);
+    return r;
+}
+
+static long sys_fork_regs(regs_t* regs) {
+    spawn_opts_t o = { (int)SYSCALL_ARG0(regs), (int)SYSCALL_ARG1(regs), { -1, -1, -1 }, -1 };
+    if (o.flags & SPAWN_FD3) return -EINVAL;
+    if (!current->user) return -EPERM;
+    int job = spawn_job(&o);
+    if (job < 0) return job;
+    struct tty* tty = 0;
+    int claim = 0;
+    int r = child_terminal(o.flags, job, STDIN_FILENO, &tty, &claim);
+    if (r) return r;
+    int fg = (o.flags & SPAWN_FOREGROUND) != 0;
+    r = task_fork(regs, job, fg);
+    if (r > 0 && fg) r = child_foreground(tty, claim, job, r);
     return r;
 }
 
@@ -842,6 +872,10 @@ void syscall_handle(regs_t* r) {
     uintptr_t n = SYSCALL_NR(r);
     if (n == SYS_SIGRETURN) {  // the one that sets every register, rax included
         signal_return(r);
+        return;
+    }
+    if (n == SYS_FORK) {  // copies the frame
+        SYSCALL_RET(r) = (uintptr_t)sys_fork_regs(r);
         return;
     }
     if (n >= NUM_SYSCALLS || !table[n]) {

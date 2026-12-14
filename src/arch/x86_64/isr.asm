@@ -23,6 +23,7 @@
 section .text
 
 extern interrupt_dispatch
+extern kernel_unlock
 
 %macro ISR_NOERR 1
 isr%1:
@@ -142,6 +143,7 @@ isr_common:
     cld
     mov rdi, rsp            ; regs_t* for the C handler
     call interrupt_dispatch
+global isr_return
 isr_return:
     cli                     ; nothing may come in between the swapgs and the iretq
     POP_REGS
@@ -151,6 +153,16 @@ isr_return:
     swapgs
 .to_kernel:
     iretq
+
+; A forked child's first code (arch_fork_stack in cpu.c), entered from
+; switch_to's ret with interrupts off and the kernel lock held, and rsp
+; at a copy of its parent's system call frame: it lets go of the lock,
+; as interrupt_dispatch would have on the way out, and leaves by that
+; frame, rax 0, back to the instruction after the parent's call.
+global fork_return
+fork_return:
+    call kernel_unlock
+    jmp isr_return
 
 ; An NMI, double fault or machine check: from anywhere, the instructions
 ; above with the program's gs included. The GS_BASE MSR says which gs

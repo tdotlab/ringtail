@@ -83,7 +83,8 @@
 #define SYS_CHAN_CONNECT 72 // (name)                  -> fd of a new channel to the listener
 #define SYS_PTY_OPEN    73  // (int fds[2], const tty_size_t*) -> 0; a pty: fds[0] its master, fds[1] the terminal
 #define SYS_WAITPID     74  // (task id or -job, int* status, WAIT_*) -> WAITED_*, or 0 (WAIT_NOHANG, nothing yet); see below
-#define NUM_SYSCALLS    75
+#define SYS_FORK        75  // (SPAWN_* flags, job)     -> the child's id; 0 in the child; see below
+#define NUM_SYSCALLS    76
 
 // Signals, numbered as on Linux. Each has a default action: most end
 // the program, which then reports EXIT_SIGNAL(sig); SIGCHLD and
@@ -204,6 +205,14 @@ typedef struct { sighandler_t handler; unsigned mask; unsigned flags; void (*res
 #define SPAWN_FD3        8
 typedef struct { int flags, job; int fd[3]; int fd3; } spawn_opts_t;
 #define SPAWN_FDS 4  // descriptors a child can be handed: 0-2 and 3
+
+// SYS_FORK makes a copy of the caller: its own copy of the memory, and
+// the same open files (offsets shared), shared memory, directory,
+// terminal, signal actions and mask, with no signal pending. Both go on
+// from the call, the child with 0, the caller with the child's id. The
+// child's job is as SYS_SPAWN's flags say (SPAWN_NEW_JOB, SPAWN_JOIN
+// with job, SPAWN_FOREGROUND; the rest are -EINVAL); with none it is
+// the caller's.
 
 // SYS_TTY_FG: the foreground job may hand the terminal to a job it
 // started. Once that job has no live tasks, the job that handed it

@@ -142,3 +142,12 @@ void shm_task_exit(task_t* t) {
     for (int i = 0; i < SHM_PER_TASK; i++)
         if (t->shm[i].obj) unmap_slot(t, &t->shm[i]);
 }
+
+// A forked child has the parent's mappings at the same addresses
+// (as_clone mapped the frames): one more reference each.
+void shm_task_fork(task_t* child, const task_t* parent) {
+    for (int i = 0; i < SHM_PER_TASK; i++) {
+        child->shm[i] = parent->shm[i];
+        if (child->shm[i].obj) child->shm[i].obj->refs++;
+    }
+}

@@ -237,6 +237,44 @@ static pte_t* pte_for(uintptr_t pml4, uintptr_t va, int create) {
     return &pt[PT_INDEX(va)];
 }
 
+// A copy of the user half of pml4, for fork: every page of its own is
+// copied to a fresh frame with the same permissions; a shared memory
+// page maps the same frame (its object counts the new mapping, shm.c).
+// Eager: the whole of it is copied now. Returns 0 when out of memory,
+// with nothing left over.
+uintptr_t as_clone(uintptr_t pml4) {
+    pte_t* src = user_pdpt(pml4);
+    if (!src) return 0;
+    uintptr_t copy = as_create();
+    if (!copy) return 0;
+    pte_t* dst = user_pdpt(copy);
+    for (int i = USER_PDPT_FIRST; i < USER_PDPT_END; i++) {
+        if (!(src[i] & PTE_PRESENT)) continue;
+        pte_t* spd = phys_to_virt(FRAME(src[i]));
+        pte_t* dpd = next_table(&dst[i], 1);
+        if (!dpd) goto fail;
+        for (int j = 0; j < 512; j++) {
+            if (!(spd[j] & PTE_PRESENT)) continue;
+            pte_t* spt = phys_to_virt(FRAME(spd[j]));
+            pte_t* dpt = next_table(&dpd[j], 1);
+            if (!dpt) goto fail;
+            for (int k = 0; k < 512; k++) {
+                pte_t e = spt[k];
+                if (!(e & PTE_PRESENT)) continue;
+                if (e & PTE_SHARED) { dpt[k] = e; continue; }
+                uintptr_t f = frame_alloc();
+                if (!f) goto fail;
+                memcpy(phys_to_virt(f), phys_to_virt(FRAME(e)), PAGE_SIZE);
+                dpt[k] = f | (e & ~0x000FFFFFFFFFF000ull);
+            }
+        }
+    }
+    return copy;
+fail:
+    as_destroy(copy);
+    return 0;
+}
+
 uint32_t as_pages(uintptr_t pml4) {
     pte_t* l3 = user_pdpt(pml4);
     uint32_t n = 0;
