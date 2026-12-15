@@ -667,10 +667,12 @@ variables and parameters (`$1`, `$#`, `$@`, `$?`, `$$`, `$!`,
 splitting on `IFS`, quoting with `'...'`, `"..."` and `\`, and `if`,
 `while`, `until`, `for`, `case`, functions (`f() { ...; }`, with `local`
 and `return`), `( subshells )` and `{ groups; }`. Its own commands are the
-usual ones: `cd` (`cd -` goes back), `pwd`, `echo`, `printf`, `test` and
+usual ones: `cd` (`cd -` goes back, `cd` alone goes home), `pwd`, `echo`, `printf`, `test` and
 `[`, `read`, `set` (`-e`, `-u`, `-x`, `-f`), `shift`, `getopts`,
-`export`, `unset`, `eval`, `.`, `exec`, `trap`, `exit`, `wait`, `break`,
-`continue`, `true`, `false` and `:`. `export NAME` puts a variable in the
+`export`, `readonly`, `unset`, `eval`, `.`, `exec`, `trap`, `exit`, `wait`, `break`,
+`continue`, `command`, `type`, `alias`, `unalias`, `true`, `false` and `:`.
+`~` is `$HOME`, and an alias takes effect from the line after the one
+that defines it, as in bash. `export NAME` puts a variable in the
 environment of every program the shell starts, and `NAME=value command`
 puts it in that one command's alone; the shell starts with the
 environment it was given. `trap 'commands' INT TERM EXIT` runs the
@@ -690,7 +692,7 @@ functions and parameters as they were; a program in a pipeline or in the
 background is spawned and runs as itself, so `tasks` and `kill` see it.
 `exec` replaces the shell with the program, which keeps its task id. The language lives in
 `src/programs/lib/shcore.c`, apart from the console, so the host test
-(`tests/test_sh.c`) can check it against bash --posix on some 500 scripts.
+(`tests/test_sh.c`) can check it against bash --posix on some 680 scripts.
 Ctrl+C stops every program in a pipeline, and Ctrl+Z stops the lot and
 gives the prompt back. `jobs` lists what is stopped or running in the
 background (`jobs -l` adds the task ids), `fg` brings a job back to the
@@ -860,8 +862,10 @@ timeout), and the DHCP client does not check that nobody else already
 has the address it was given (RFC 5227). The e1000 is the only card it
 drives. `factor` stops at 2^64-1, where GNU's goes on to bigger numbers: a bigger one is refused with a message.
 
-The shell is POSIX shell without `command`/`type`, `readonly`, aliases
-or `~` for the home directory. Its job control is
+The shell is POSIX shell. Nothing sets `HOME`, so until you do, `~` and
+`cd` alone mean the root; `~user` stays as typed, there being no users.
+A program is looked for in the root directory whatever `PATH` says,
+and `command -v` and `type` say the same. Its job control is
 smaller than bash's: a stop ends the rest of the command line (with `a;
 b`, stopping `a` means `b` never runs), nothing says `Done` when a
 background job ends, it remembers 32 jobs and forgets the oldest, and

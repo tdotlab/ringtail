@@ -120,6 +120,28 @@ static void child_signals(void) {
         if (s != SIGKILL && s != SIGSTOP) signal(s, ign >> s & 1 ? SIG_IGN : SIG_DFL);
 }
 
+static int runnable(const char* p) {
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, X_OK) == 0;
+}
+
+int shos_which(const char* name, const char* path, char* out, size_t size) {
+    if (!*name) return 0;
+    if (strchr(name, '/')) {
+        snprintf(out, size, "%s", name);
+        return runnable(out);
+    }
+    if (!path) path = "/usr/bin:/bin";
+    while (*path) {
+        const char* c = strchr(path, ':');
+        size_t n = c ? (size_t)(c - path) : strlen(path);
+        snprintf(out, size, "%.*s%s%s", (int)n, path, n ? "/" : "", name);
+        if (runnable(out)) return 1;
+        path += n + (c != 0);
+    }
+    return 0;
+}
+
 // Like execvpe, without its habit of handing a file that is not a program
 // to /bin/sh: ENOEXEC comes back, and the core runs it. The PATH looked
 // in is env's.

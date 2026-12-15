@@ -310,7 +310,7 @@ with `tk.c`. pleroma never waits on a client: a full queue drops events.
 | barb, the coding agent | the barb repository's C version (`c/src/core`, `c/src/ringtail`), then its `c/tools/to_ringtail.sh`; `vendor/barb` here is a copy | `barb_tests` in `qemu_test.py`; the core's own tests in the barb repository |
 | fetch -d, -H, -e, -t | `programs/net/fetch.c` | `post_tests` in `qemu_test.py` |
 | TLS, certificates, crypto | `programs/lib/tls.c`, `x509.c`, `sig.c`, `aesgcm.c`, `chachapoly.c`, `x25519.c` | `test_tls`, `test_x509`, `test_sig`, `test_crypto` (`gen_*` scripts make the cases) |
-| the shell language | `programs/lib/shcore.c`, `sh.h`; subshells fork in `fork_shell`, through `shos_fork` | `test_sh` (cases from `gen_sh_cases.py`, run against dash and bash); the script block in `qemu_test.py` |
+| the shell language | `programs/lib/shcore.c`, `sh.h`; subshells fork in `fork_shell`, through `shos_fork`; the lexer splices an alias's value into the text (`alias_try`), so node offsets stay good | `test_sh` (cases from `gen_sh_cases.py`, run against dash and bash); the script block in `qemu_test.py` |
 | the shell at the console (editing, Tab, history, built-ins) | `programs/apps/saklas.c` | `qemu_test.py` |
 | a text tool | `programs/text/<tool>.c` and its core if it has one | `gen_text_cases.py` → `text_cases.py`, recorded from GNU |
 | the window server | `programs/apps/pleroma.c`, `lib/wm.c`, `lib/wsys.h` | `test_wm`, `wintest` |

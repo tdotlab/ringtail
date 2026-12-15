@@ -35,6 +35,16 @@ int shos_stat(const char* path, long* size) {
     return d.flags & DIRENT_DIR ? SHS_DIR : SHS_FILE;
 }
 
+// A bare name is a program in the root (the kernel looks nowhere else);
+// any other is taken as it is. There is no PATH.
+int shos_which(const char* name, const char* path, char* out, size_t size) {
+    (void)path;
+    long n;
+    if (!*name) return 0;
+    snprintf(out, size, "%s%s", strchr(name, '/') ? "" : "/", name);
+    return shos_stat(out, &n) == SHS_FILE;
+}
+
 int shos_readdir(const char* path, int* cursor, char* name, size_t size, int* isdir) {
     dirent_t d;
     for (;;) {

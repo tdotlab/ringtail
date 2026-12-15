@@ -199,8 +199,8 @@ enum { CTL_NONE, CTL_BREAK, CTL_CONTINUE, CTL_RETURN, CTL_EXIT, CTL_ABORT, CTL_I
 
 typedef struct var {
     struct var* next;
-    char* name, *val;  // val 0: exported (export x) but not set yet
-    int exported;
+    char* name, *val;  // val 0: not set yet, but exported or read-only (export x)
+    int exported, ro;
 } var_t;
 
 typedef struct func {
@@ -214,7 +214,7 @@ typedef struct func {
 typedef struct save {
     struct save* next;
     char* name, *val;  // val 0: it was unset
-    int exported;
+    int exported, ro, had;  // had: the variable was there (unset but exported or read-only)
 } save_t;
 
 static struct {
@@ -265,27 +265,53 @@ static const char* vget(const char* name) {
 
 static int gopt_pos;  // getopts: where it is in a bundle like -ab (0: at the start)
 
-static void vsetn(const char* name, int n, const char* val) {
-    if (n == 6 && !memcmp(name, "OPTIND", 6)) gopt_pos = 0;
+// The variable, made (unset, not exported) if it is not there.
+static var_t* vmake(const char* name, int n) {
     var_t* v = vfind(name, n);
-    char* copy = xstrdup(val);
-    if (v) {
-        free(v->val);
-        v->val = copy;
-        return;
-    }
+    if (v) return v;
     v = xmalloc(sizeof *v);
     v->name = xstrndup(name, (size_t)n);
-    v->val = copy;
-    v->exported = 0;
+    v->val = 0;
+    v->exported = v->ro = 0;
     unsigned h = vhash(name, n);
     v->next = vars[h];
     vars[h] = v;
+    return v;
 }
 
-static void vset(const char* name, const char* val) { vsetn(name, (int)strlen(name), val); }
+static void vput(const char* name, int n, const char* val) {  // read-only or not
+    if (n == 6 && !memcmp(name, "OPTIND", 6)) gopt_pos = 0;
+    var_t* v = vmake(name, n);
+    char* copy = xstrdup(val);
+    free(v->val);
+    v->val = copy;
+}
 
-static void vunset(const char* name) {
+static void say(const char* fmt, ...);
+
+static void ro_error(const char* name, int n) {
+    say("%.*s: readonly variable", n > 60 ? 60 : n, name);
+}
+
+// Sets a variable. -1 (and a message) if it is read-only.
+static int vsetn(const char* name, int n, const char* val) {
+    var_t* v = vfind(name, n);
+    if (v && v->ro) {
+        ro_error(name, n);
+        return -1;
+    }
+    vput(name, n, val);
+    return 0;
+}
+
+static int vset(const char* name, const char* val) { return vsetn(name, (int)strlen(name), val); }
+
+static int is_ro(const char* name, int n) {
+    var_t* v = vfind(name, n);
+    return v && v->ro;
+}
+
+static void vdrop(const char* name) {  // read-only or not
     int n = (int)strlen(name);
     if (!strcmp(name, "OPTIND")) gopt_pos = 0;
     for (var_t** p = &vars[vhash(name, n)]; *p; p = &(*p)->next) {
@@ -298,6 +324,65 @@ static void vunset(const char* name) {
             return;
         }
     }
+}
+
+// Unsets a variable. -1 if it is read-only.
+static int vunset(const char* name) {
+    if (is_ro(name, (int)strlen(name))) return -1;
+    vdrop(name);
+    return 0;
+}
+
+// ---- Aliases ----
+
+typedef struct alias {
+    struct alias* next;
+    char* name, *val;
+} alias_t;
+
+static alias_t* aliases;  // sorted by name
+
+static alias_t* alias_find(const char* name, int n) {
+    for (alias_t* a = aliases; a; a = a->next)
+        if ((int)strlen(a->name) == n && memcmp(a->name, name, (size_t)n) == 0) return a;
+    return 0;
+}
+
+// What an alias can be called: no blanks, quotes, $, `, / or = and
+// nothing that ends a word.
+static int is_alias_name(const char* s, int n) {
+    for (int i = 0; i < n; i++)
+        if (strchr(" \t\n;&|<>()=/$`\\'\"", s[i])) return 0;
+    return n > 0;
+}
+
+static void alias_set(const char* name, int n, const char* val) {
+    alias_t* a = alias_find(name, n);
+    if (!a) {
+        a = xmalloc(sizeof *a);
+        a->name = xstrndup(name, (size_t)n);
+        a->val = 0;
+        alias_t** p = &aliases;
+        while (*p && strcmp((*p)->name, a->name) < 0) p = &(*p)->next;
+        a->next = *p;
+        *p = a;
+    }
+    free(a->val);
+    a->val = xstrdup(val);
+}
+
+static int alias_drop(const char* name) {
+    for (alias_t** p = &aliases; *p; p = &(*p)->next) {
+        if (strcmp((*p)->name, name) == 0) {
+            alias_t* a = *p;
+            *p = a->next;
+            free(a->name);
+            free(a->val);
+            free(a);
+            return 0;
+        }
+    }
+    return -1;
 }
 
 static func_t* ffind(const char* name) {
@@ -344,6 +429,8 @@ static void save_var(save_t** list, const char* name, int n) {
     var_t* v = vfind(name, n);
     s->val = v && v->val ? xstrdup(v->val) : 0;
     s->exported = v && v->exported;
+    s->ro = v && v->ro;
+    s->had = v != 0;
     s->next = *list;
     *list = s;
 }
@@ -353,11 +440,16 @@ static void restore_vars(save_t* list) {
     while (list) {
         save_t* s = list;
         list = s->next;
-        if (s->val) {
-            vset(s->name, s->val);
-            vfind(s->name, (int)strlen(s->name))->exported = s->exported;
+        if (s->had) {
+            int n = (int)strlen(s->name);
+            var_t* v = vmake(s->name, n);
+            free(v->val);
+            v->val = s->val ? xstrdup(s->val) : 0;
+            v->exported = s->exported;
+            v->ro = s->ro;
+            if (n == 6 && !memcmp(s->name, "OPTIND", 6)) gopt_pos = 0;
         } else {
-            vunset(s->name);
+            vdrop(s->name);
         }
         free(s->name);
         free(s->val);
@@ -427,10 +519,19 @@ typedef struct hdrec {
     int op_at, bs, be;  // be: past the line with the delimiter
 } hdrec_t;
 
+// Text that aliases were put into: the source with an alias's value in
+// place of its name.
+typedef struct srcbuf {
+    struct srcbuf* next;
+    char text[];
+} srcbuf_t;
+
 typedef struct {
     const char* base;
     int len;
     hdrec_t* hdocs, **hdtail;
+    srcbuf_t* own;       // the texts aliases made, newest (base) first
+    int tail_at, tail_orig;  // from base[tail_at] on, the text is the original from tail_orig
 } src_t;
 
 typedef struct word {
@@ -485,6 +586,11 @@ typedef struct {
     redir_t* pend[16];   // here-documents waiting for their line to end
     int npend;
     int depth;
+    int noalias;         // the text was read once already (a function's body)
+    int incs;            // inside $( ) while finding its end
+    int anext;           // 1 + where an alias's value ended in a blank: the next word may be one too
+    struct { alias_t* a; int end; } astk[16];  // the aliases whose text is being read
+    int nastk;
 } lex_t;
 
 static void lx_init(lex_t* L, src_t* src, int eof_ok) {
@@ -571,6 +677,7 @@ static void scan_cmdsub(lex_t* L) {
     L->have = 0;
     L->npend = 0;
     L->depth++;
+    L->incs++;  // aliases inside are put in when it runs
     p_clist(L, 1);
     int end = L->n;
     if (!L->err) {
@@ -851,6 +958,69 @@ static int expect(lex_t* L, const char* w) {
 }
 
 static int is_redir(int t) { return t == T_IONUM || (t >= T_LESS && t <= T_CLOBBER); }
+
+static int is_reserved(lex_t* L) {
+    static const char* const words[] = { "!", "{", "}", "case", "do", "done", "elif", "else", "esac", "fi", "for", "if", "in", "then", "until", "while" };
+    for (size_t i = 0; i < sizeof words / sizeof *words; i++)
+        if (is_word(L, words[i])) return 1;
+    return 0;
+}
+
+// Puts v in place of the word in hand, in a copy of the text, and reads
+// on from its start. The texts before stay, for the words taken from them.
+static void lx_splice(lex_t* L, const char* v, int vn) {
+    src_t* src = L->src;
+    int ts = L->ts, te = L->te, d = vn - (te - ts);
+    srcbuf_t* b = xmalloc(sizeof *b + (size_t)(L->n + d) + 1);
+    memcpy(b->text, L->s, (size_t)ts);
+    memcpy(b->text + ts, v, (size_t)vn);
+    memcpy(b->text + ts + vn, L->s + te, (size_t)(L->n - te));
+    b->text[L->n + d] = 0;
+    b->next = src->own;
+    src->own = b;
+    if (te > src->tail_at) {
+        src->tail_orig += te - src->tail_at;
+        src->tail_at = ts + vn;
+    } else {
+        src->tail_at += d;
+    }
+    src->base = b->text;
+    src->len += d;
+    L->s = src->base;
+    L->n = src->len;
+    L->i = ts;
+    L->have = 0;
+    for (int k = 0; k < L->nastk; k++)
+        if (L->astk[k].end >= te) L->astk[k].end += d;
+    if (L->anext && L->anext - 1 >= te) L->anext += d;
+}
+
+// If the word in hand is an alias, puts its value there. 1 if it did.
+static int alias_try(lex_t* L) {
+    if (L->noalias || L->incs || !aliases || tok(L) != T_WORD || is_reserved(L)) return 0;
+    alias_t* a = alias_find(L->s + L->ts, L->te - L->ts);
+    if (!a) return 0;
+    while (L->nastk && L->astk[L->nastk - 1].end <= L->ts) L->nastk--;
+    for (int k = 0; k < L->nastk; k++)
+        if (L->astk[k].a == a) return 0;  // it is in its own value
+    if (L->nastk == (int)(sizeof L->astk / sizeof *L->astk)) return 0;
+    int ts = L->ts, vn = (int)strlen(a->val);
+    lx_splice(L, a->val, vn);
+    L->astk[L->nastk].a = a;
+    L->astk[L->nastk++].end = ts + vn;
+    if (vn && (a->val[vn - 1] == ' ' || a->val[vn - 1] == '\t')) L->anext = ts + vn + 1;
+    return 1;
+}
+
+// Back to the caller's own text once what aliases made has been read,
+// so that their copies end with the command that used them.
+static void src_release(src_t* src) {
+    while (src->own) {
+        srcbuf_t* b = src->own;
+        src->own = b->next;
+        free(b);
+    }
+}
 
 static word_t* wnew(lex_t* L) {
     word_t* w = aalloc(sizeof *w);
@@ -1133,6 +1303,9 @@ static node_t* p_simple(lex_t* L) {
             continue;
         }
         if (t != T_WORD) break;
+        int next = L->anext && L->ts >= L->anext - 1;  // after an alias that ended in a blank
+        if (next) L->anext = 0;
+        if ((!x->words || next) && alias_try(L)) continue;
         word_t* w = wnew(L);
         int eq = 0;
         while (eq < w->n && w->p[eq] != '=') eq++;
@@ -1145,6 +1318,7 @@ static node_t* p_simple(lex_t* L) {
         }
         adv(L);
     }
+    L->anext = 0;
     if (!x->words && !x->assigns && !x->redirs) {
         near(L);
         return 0;
@@ -1156,6 +1330,7 @@ static node_t* p_simple(lex_t* L) {
 static node_t* p_command(lex_t* L) {
     if (L->depth >= MAX_DEPTH) { lx_bad(L, "commands nested too deeply"); return 0; }
     L->depth++;
+    while (alias_try(L)) {}
     int t = tok(L), s = L->ts;
     node_t* x = 0;
     if (t == T_LPAR) {
@@ -1312,6 +1487,10 @@ enum {
     C_HD,     // a here-document: like "..." but a " is just a "
     C_ARITH,  // inside $(( )): like a here-document, and quotes go
     C_DQW,    // the word of ${x-word} inside "...": quotes inside it quote
+    // These are C_UNQ with tilde expansion (~ is $HOME) at the start:
+    C_TILDE,   // a word
+    C_ASSIGN,  // the value of an assignment: after each : as well
+    C_DECL,    // an argument of export, readonly or local: name=~ is an assignment
 };
 
 static void ex_seq(xbuf_t* x, const char* p, int n, int ctx);
@@ -1322,7 +1501,7 @@ static int arith_eval(const char* s, int64_t* out);
 
 // The end of the $..., ${...}, $(...) or $((...)) at p[i].
 static int raw_end(const char* p, int i, int n, int dq) {
-    src_t src = { p, n, 0, 0 };
+    src_t src = { p, n, 0, 0, 0, 0, 0 };
     src.hdtail = &src.hdocs;
     lex_t L;
     lx_init(&L, &src, 1);
@@ -1362,12 +1541,40 @@ static int ex_dq(xbuf_t* x, const char* p, int i, int n) {  // after the opening
     return i < n ? i + 1 : n;
 }
 
+// A ~ at p[i] where a tilde prefix may start: ~ or ~/... is $HOME
+// (or / if HOME is unset), quoted. ~name is left alone: there are no
+// other users' homes here, and ~+ and ~- are not POSIX.
+static int ex_tilde(xbuf_t* x, const char* p, int i, int n, int colons) {
+    int j = i + 1;
+    if (j < n && p[j] != '/' && !(colons && p[j] == ':')) {
+        xput(x, '~', M_LIT);
+        return j;
+    }
+    const char* h = vget("HOME");
+    if (!h) h = "/";
+    if (*h) xputs(x, h, (int)strlen(h), M_Q);
+    else xput(x, 0, M_EMPTYQ);
+    return j;
+}
+
 static void ex_seq(xbuf_t* x, const char* p, int n, int ctx) {
     int i = 0;
+    int tl = -1, colons = 0;  // where a ~ starts a tilde prefix; whether a : starts another
+    if (ctx == C_TILDE || ctx == C_ASSIGN) tl = 0;
+    if (ctx == C_ASSIGN) colons = 1;
+    if (ctx == C_DECL) {
+        int k = 0;
+        while (k < n && is_namec((unsigned char)p[k])) k++;
+        colons = k < n && p[k] == '=' && is_name(p, k);
+        tl = colons ? k + 1 : 0;
+    }
+    if (ctx >= C_TILDE) ctx = C_UNQ;
     int vm = ctx == C_UNQ ? M_LIT : M_Q;
     while (i < n && !S.ctl) {
         char c = p[i];
-        if (c == '\\') {
+        if (c == '~' && i == tl) {
+            i = ex_tilde(x, p, i, n, colons);
+        } else if (c == '\\') {
             if (i + 1 >= n) { xput(x, c, vm); i++; continue; }
             char d = p[i + 1];
             if (d == '\n') { i += 2; continue; }
@@ -1395,6 +1602,7 @@ static void ex_seq(xbuf_t* x, const char* p, int n, int ctx) {
         } else {
             xput(x, c, vm);
             i++;
+            if (c == ':' && colons) tl = i;
         }
     }
 }
@@ -1509,7 +1717,7 @@ static int pmatch(const char* p, const unsigned char* lit, int pn, const char* s
 // A pattern expanded: its characters, and which are just themselves.
 static void ex_pattern(const char* p, int n, char** pc, unsigned char** pl, int* pn) {
     xbuf_t x = { 0 };
-    ex_seq(&x, p, n, C_UNQ);
+    ex_seq(&x, p, n, C_TILDE);
     char* c = aalloc((size_t)x.n + 1);
     unsigned char* l = aalloc((size_t)x.n + 1);
     int k = 0;
@@ -1591,7 +1799,7 @@ static void ex_brace(xbuf_t* x, const char* p, int n, int q) {  // the text insi
     int wn = n - i;
     const char* v = at ? (S.pc ? joined_params() : 0) : getparam(name, nl, buf);
     int use_word = colon ? (!v || !*v) : !v;
-    int wctx = q ? C_DQW : C_UNQ;
+    int wctx = q ? C_DQW : C_TILDE;
     switch (op) {
     case '-':
         if (use_word) ex_seq(x, w, wn, wctx);
@@ -1614,7 +1822,11 @@ static void ex_brace(xbuf_t* x, const char* p, int n, int q) {  // the text insi
             }
             int len;
             char* s = expand_str(w, wn, wctx, &len);
-            vsetn(name, nl, s);
+            if (S.ctl) return;
+            if (vsetn(name, nl, s) < 0) {
+                sh_abort(2);
+                return;
+            }
             put_val(x, s, len, q);
         } else if (at) {
             ex_at(x, name[0], q);
@@ -1984,19 +2196,27 @@ static void x_fields(xbuf_t* x, argv_t* out) {
 // Nothing in the word needs expanding.
 static int plain(const char* p, int n) {
     for (int i = 0; i < n; i++)
-        if (strchr("\\'\"$`*?[", p[i])) return 0;
+        if (strchr("\\'\"$`*?[~", p[i])) return 0;
     return 1;
+}
+
+// Whether the command is one whose name=value arguments are expanded
+// as assignments (export x=~/bin).
+static int is_decl(const char* s) {
+    return !strcmp(s, "export") || !strcmp(s, "readonly") || !strcmp(s, "local");
 }
 
 // The words expanded into fields. -1 if an error stopped it.
 static int expand_words(word_t* w, argv_t* out) {
+    int first = out->n, ctx = C_TILDE;
     for (; w; w = w->next) {
+        if (out->n == first + 1 && ctx == C_TILDE && is_decl(out->v[first])) ctx = C_DECL;
         if (plain(w->p, w->n)) {
             av_add(out, adup(w->p, w->n));
             continue;
         }
         xbuf_t x = { 0 };
-        ex_seq(&x, w->p, w->n, C_UNQ);
+        ex_seq(&x, w->p, w->n, ctx);
         if (S.ctl) {
             xfree(&x);
             return -1;
@@ -2079,7 +2299,10 @@ static int64_t ar_var(ar_t* a, const char* name, int n) {
 static void ar_store(ar_t* a, const char* name, int n, int64_t v) {
     if (a->noeval || a->err) return;
     char nb[24];
-    vsetn(name, n, itoa64(v, nb));
+    if (vsetn(name, n, itoa64(v, nb)) < 0) {
+        a->err = 1;
+        sh_abort(2);
+    }
 }
 
 static int64_t ar_unary(ar_t* a) {
@@ -2322,6 +2545,7 @@ static int arith_eval(const char* s, int64_t* out) {
 
 static int run(node_t* x);
 static int run_text(const char* text, int n, int eof_ok, int* more_at, int top);
+static int text_read;  // the next run_text's text was read before: put in no aliases
 static const sh_builtin_t* core_find(const char* name);
 static const sh_builtin_t* ext_find(const char* name);
 static int b_exec(int argc, char** argv);
@@ -2643,7 +2867,7 @@ static int apply_redirs(redir_t* r, rsaves_t* sv) {
         if (r->op == T_DLESS || r->op == T_DLESSDASH) {
             src = hd_pipe(r);
         } else {
-            char* w = expand_str(r->p, r->n, C_UNQ, 0);
+            char* w = expand_str(r->p, r->n, C_TILDE, 0);
             if (S.ctl) goto fail;
             if (r->op == T_LESSAND || r->op == T_GREATAND) {
                 int d = dup_target(w);
@@ -2689,7 +2913,7 @@ static int prog_fds(redir_t* r, int fds[3], int* fd3, int* opened, int* nopen) {
         if (r->op == T_DLESS || r->op == T_DLESSDASH) {
             fd = hd_pipe(r);
         } else {
-            char* w = expand_str(r->p, r->n, C_UNQ, 0);
+            char* w = expand_str(r->p, r->n, C_TILDE, 0);
             if (S.ctl) goto fail;
             if (r->op == T_LESSAND || r->op == T_GREATAND) {
                 int d = dup_target(w);
@@ -3124,7 +3348,11 @@ static int run_prog(node_t* x, argv_t* av) {
     for (word_t* w = x->assigns; w; w = w->next) {
         int eq = 0, len;
         while (w->p[eq] != '=') eq++;
-        char* v = expand_str(w->p + eq + 1, w->n - eq - 1, C_UNQ, &len);
+        char* v = expand_str(w->p + eq + 1, w->n - eq - 1, C_ASSIGN, &len);
+        if (!S.ctl && is_ro(w->p, eq)) {
+            ro_error(w->p, eq);
+            sh_abort(2);
+        }
         if (S.ctl) {
             free(ex.v);
             return 1;
@@ -3177,10 +3405,11 @@ static void read_all(int fd, str_t* out) {
 // anything else runs in a shell of its own.
 static void run_capture(const char* text, int n, str_t* out) {
     amark_t m = amark();
-    src_t src = { text, n, 0, 0 };
+    src_t src = { text, n, 0, 0, 0, 0, 0 };
     src.hdtail = &src.hdocs;
     lex_t L;
     lx_init(&L, &src, 1);
+    L.noalias = 1;  // read only to look for a quicker way: run_text puts them in
     node_t* x = p_clist(&L, 1);
     if (x && tok(&L) != T_EOF) near(&L);
     S.did_subst = 1;
@@ -3199,7 +3428,7 @@ static void run_capture(const char* text, int n, str_t* out) {
     }
     int st = 2, id = -1, p[2] = { -1, -1 };
     if (!c->next && !c->bg && c->kind == N_SIMPLE && !c->assigns && !c->redirs && c->words &&
-        plain(c->words->p, c->words->n)) {
+        plain(c->words->p, c->words->n) && !alias_find(c->words->p, c->words->n)) {
         char* name = adup(c->words->p, c->words->n);
         const sh_builtin_t* b = ffind(name) ? 0 : core_find(name);
         if (b && (b->flags & SHB_PURE)) {
@@ -3264,10 +3493,13 @@ static int assign_word(word_t* w, save_t** save, str_t* tr) {
     int eq = 0;
     while (w->p[eq] != '=') eq++;
     int len;
-    char* v = expand_str(w->p + eq + 1, w->n - eq - 1, C_UNQ, &len);
+    char* v = expand_str(w->p + eq + 1, w->n - eq - 1, C_ASSIGN, &len);
     if (S.ctl) return -1;
     if (save) save_var(save, w->p, eq);
-    vsetn(w->p, eq, v);
+    if (vsetn(w->p, eq, v) < 0) {
+        sh_abort(2);
+        return -1;
+    }
     if (tr) {
         sputc(tr, ' ');
         sput(tr, w->p, eq + 1);
@@ -3351,6 +3583,7 @@ static int call_func(func_t* f, node_t* x, argv_t* av) {
     S.fdepth++;
     char* body = adup(f->body, f->len);  // the function may be changed while it runs
     S.last = 0;
+    text_read = 1;  // its aliases were put in when it was defined
     run_text(body, f->len, 1, 0, 0);
     int st = S.last;
     S.fdepth--;
@@ -3600,7 +3833,11 @@ static int run_for(node_t* x) {
     }
     S.loops++;
     for (int i = 0; i < av.n; i++) {
-        vsetn(x->name, x->nlen, av.v[i]);
+        if (vsetn(x->name, x->nlen, av.v[i]) < 0) {
+            sh_abort(2);
+            st = 2;
+            break;
+        }
         st = run(x->b);
         if (S.ctl && loop_ctl()) break;
         if (stop()) break;
@@ -3614,7 +3851,7 @@ static int run_for(node_t* x) {
 static int run_case(node_t* x) {
     amark_t m = amark();
     int sn;
-    char* subj = expand_str(x->words->p, x->words->n, C_UNQ, &sn);
+    char* subj = expand_str(x->words->p, x->words->n, C_TILDE, &sn);
     if (S.ctl) {
         arelease(m);
         return 1;
@@ -3711,18 +3948,33 @@ static int run(node_t* x) {
 // text is all there is; if not, P_MORE says the last command is not
 // finished, and *more_at where it starts. top: at the prompt.
 static int run_text(const char* text, int n, int eof_ok, int* more_at, int top) {
-    src_t src = { text, n, 0, 0 };
+    src_t src = { text, n, 0, 0, 0, 0, 0 };
     src.hdtail = &src.hdocs;
     lex_t L;
     lx_init(&L, &src, eof_ok);
-    int r = P_OK;
+    L.noalias = text_read;
+    text_read = 0;
+    int r = P_OK, ostart = 0;
     while (!stop()) {
+        if (src.own && L.i >= src.tail_at) {  // past what aliases made: back to the text itself
+            int o = L.i - src.tail_at + src.tail_orig;
+            src_release(&src);
+            for (int k = 0; k < L.nastk; k++) L.astk[k].end += o - L.i;
+            if (L.anext) L.anext += o - L.i;
+            src.base = L.s = text;
+            src.len = L.n = n;
+            src.tail_at = src.tail_orig = 0;
+            L.pe += o - L.i;
+            L.i = o;
+            L.have = 0;
+        }
         amark_t m = amark();
         int start = L.i;
+        if (start >= src.tail_at) ostart = start - src.tail_at + src.tail_orig;
         node_t* x = p_complete(&L);
         if (L.err) {
             if (L.err == P_MORE) {
-                if (more_at) *more_at = start;
+                if (more_at) *more_at = ostart;
                 r = P_MORE;
             } else {
                 say("%s", L.emsg);
@@ -3745,6 +3997,7 @@ static int run_text(const char* text, int n, int eof_ok, int* more_at, int top) 
         src.hdocs = 0;
         src.hdtail = &src.hdocs;
     }
+    src_release(&src);
     return r;
 }
 
@@ -4154,13 +4407,14 @@ static int* opt_ref(char c) {
 
 static int var_cmp(const void* a, const void* b) { return strcmp((*(var_t* const*)a)->name, (*(var_t* const*)b)->name); }
 
-// The variables, sorted, as commands that would set them again.
-static void list_vars(const char* prefix, int exported_only) {
+// The variables, sorted, as name='value' after prefix: those set
+// (which 0), exported (1) or read-only (2).
+static void list_vars(const char* prefix, int which) {
     var_t** v = 0;
     int n = 0, cap = 0;
     for (int h = 0; h < NBUCKETS; h++) {
         for (var_t* x = vars[h]; x; x = x->next) {
-            if (exported_only ? !x->exported : !x->val) continue;
+            if (which == 1 ? !x->exported : which == 2 ? !x->ro : !x->val) continue;
             if (n == cap) v = xrealloc(v, (size_t)(cap = cap * 2 + 16) * sizeof *v);
             v[n++] = x;
         }
@@ -4268,8 +4522,9 @@ static int b_unset(int argc, char** argv) {
         } else if (!is_name(argv[a], (int)strlen(argv[a]))) {
             say("unset: %s: not a variable name", argv[a]);
             st = 1;
-        } else {
-            vunset(argv[a]);
+        } else if (vunset(argv[a]) < 0) {
+            say("unset: %s: cannot unset: readonly variable", argv[a]);
+            st = 1;
         }
     }
     return st;
@@ -4335,7 +4590,7 @@ static int b_read(int argc, char** argv) {
     const char* e = esc.s;
     int n = line.n;
     if (a == argc) {
-        vset("REPLY", s);
+        if (vset("REPLY", s) < 0) eof = 1;
     } else {
         const char* sep = ifs();
 #define SEP(k) (!e[k] && is_ifs(sep, s[k]))
@@ -4358,7 +4613,7 @@ static int b_read(int argc, char** argv) {
                 }
             }
             char* v = xstrndup(s + from, (size_t)(to - from));
-            vset(argv[k], v);
+            if (vset(argv[k], v) < 0) eof = 1;
             free(v);
         }
 #undef SEP
@@ -4435,6 +4690,7 @@ static int b_eval(int argc, char** argv) {
 }
 
 static int b_local(int argc, char** argv) {
+    int st = 0;
     if (!S.frame) {
         say("local: not in a function");
         return 2;
@@ -4447,17 +4703,26 @@ static int b_local(int argc, char** argv) {
             say("local: %s: not a variable name", s);
             return 2;
         }
+        if (is_ro(s, eq)) {
+            say("local: %.*s: readonly variable", eq, s);
+            st = 1;
+            continue;
+        }
         save_var(S.frame, s, eq);
         if (s[eq]) vsetn(s, eq, s + eq + 1);
     }
-    return 0;
+    return st;
 }
 
-static int b_export(int argc, char** argv) {
+// export and readonly: [-p] [name[=value] ...]. Without names, the
+// list, written so that the shell can read it back.
+static int mark_vars(int argc, char** argv, int ro) {
+    const char* what = ro ? "readonly" : "export";
     int a = 1, st = 0;
     if (a < argc && !strcmp(argv[a], "-p")) a++;
+    if (a < argc && !strcmp(argv[a], "--")) a++;
     if (a >= argc) {
-        list_vars("export ", 1);
+        list_vars(ro ? "readonly " : "export ", ro ? 2 : 1);
         return 0;
     }
     for (; a < argc; a++) {
@@ -4465,24 +4730,23 @@ static int b_export(int argc, char** argv) {
         int eq = 0;
         while (s[eq] && s[eq] != '=') eq++;
         if (!is_name(s, eq)) {
-            say("export: %s: not a variable name", s);
+            say("%s: %s: not a variable name", what, s);
             st = 1;
             continue;
         }
-        if (s[eq]) vsetn(s, eq, s + eq + 1);
-        var_t* v = vfind(s, eq);
-        if (!v) {  // not set yet: exported once it is
-            v = xmalloc(sizeof *v);
-            v->name = xstrndup(s, (size_t)eq);
-            v->val = 0;
-            unsigned h = vhash(s, eq);
-            v->next = vars[h];
-            vars[h] = v;
+        if (s[eq] && vsetn(s, eq, s + eq + 1) < 0) {
+            sh_abort(2);
+            return 2;
         }
-        v->exported = 1;
+        var_t* v = vmake(s, eq);  // if not set yet, it is still marked
+        if (ro) v->ro = 1;
+        else v->exported = 1;
     }
     return st;
 }
+
+static int b_export(int argc, char** argv) { return mark_vars(argc, argv, 0); }
+static int b_readonly(int argc, char** argv) { return mark_vars(argc, argv, 1); }
 
 static void bg_forget(int k) {
     memmove(S.bgids + k, S.bgids + k + 1, (size_t)(S.nbg - k - 1) * sizeof *S.bgids);
@@ -4574,6 +4838,10 @@ static int b_getopts(int argc, char** argv) {
     const char* name = argv[2];
     if (!is_name(name, (int)strlen(name))) {
         say("getopts: %s: not a variable name", name);
+        return 2;
+    }
+    if (is_ro(name, (int)strlen(name))) {
+        ro_error(name, (int)strlen(name));
         return 2;
     }
     char** args = argc > 3 ? argv + 3 : S.pv;
@@ -4740,7 +5008,8 @@ static int b_bg(int argc, char** argv) {
 }
 
 static int b_cd(int argc, char** argv) {
-    const char* dir = argc > 1 ? argv[1] : "/";
+    const char* home = vget("HOME");
+    const char* dir = argc > 1 ? argv[1] : home && *home ? home : "/";
     int show = 0;
     if (!strcmp(dir, "-")) {
         dir = vget("OLDPWD");
@@ -4792,6 +5061,178 @@ static int b_exec(int argc, char** argv) {
     return st;
 }
 
+static const sh_builtin_t* core_find(const char* name);
+static const sh_builtin_t* ext_find(const char* name);
+
+static int is_keyword(const char* s) {
+    static const char* const kw[] = { "!", "{", "}", "case", "do", "done", "elif", "else", "esac",
+                                      "fi", "for", "if", "in", "then", "until", "while" };
+    for (size_t i = 0; i < sizeof kw / sizeof *kw; i++)
+        if (!strcmp(s, kw[i])) return 1;
+    return 0;
+}
+
+// What each name would run, looked for as the shell looks for it: as
+// command -v (a word, or the program's path) or as type (verbose).
+// 1 if any is not found.
+static int describe(int n, char** names, int verbose, const char* who) {
+    int st = 0;
+    str_t o = { 0, 0, 0 };
+    for (int i = 0; i < n; i++) {
+        const char* name = names[i];
+        const sh_builtin_t* b;
+        char path[PBUF];
+        const char* what = 0;  // for type: what it is
+        const char* show = name;  // for command -v
+        alias_t* al = alias_find(name, (int)strlen(name));
+        if (al) {
+            if (verbose) {
+                sputs(&o, name);
+                sputs(&o, " is aliased to `");
+                sputs(&o, al->val);
+                sputs(&o, "'\n");
+            } else {
+                sputs(&o, "alias ");
+                sputs(&o, name);
+                sputc(&o, '=');
+                put_quoted(&o, al->val);
+                sputc(&o, '\n');
+            }
+            continue;
+        } else if (is_keyword(name)) {
+            what = "a shell keyword";
+        } else if (ffind(name)) {
+            what = "a function";
+        } else if ((b = core_find(name)) || (b = ext_find(name))) {
+            what = b->flags & SHB_SPECIAL ? "a special shell builtin" : "a shell builtin";
+        } else if (shos_which(name, vget("PATH"), path, sizeof path)) {
+            show = path;
+        } else {
+            if (verbose) say("%s: %s: not found", who, name);
+            st = 1;
+            continue;
+        }
+        if (!verbose) {
+            sputs(&o, show);
+        } else {
+            sputs(&o, name);
+            sputs(&o, " is ");
+            sputs(&o, what ? what : show);
+        }
+        sputc(&o, '\n');
+    }
+    if (o.n) bout(1, o.s, o.n);
+    free(o.s);
+    return st;
+}
+
+// alias [-p] [name[=value]]: alone, the aliases as name='value'
+// (-p: as alias commands).
+static int b_alias(int argc, char** argv) {
+    int a = 1, p = 0;
+    for (; a < argc && argv[a][0] == '-' && argv[a][1]; a++) {
+        if (!strcmp(argv[a], "--")) {
+            a++;
+            break;
+        }
+        for (const char* o = argv[a] + 1; *o; o++) {
+            if (*o != 'p') {
+                say("alias: -%c: no such option", *o);
+                return 2;
+            }
+            p = 1;
+        }
+    }
+    int st = 0;
+    str_t o = { 0, 0, 0 };
+    if (a == argc || p) {
+        for (alias_t* x = aliases; x; x = x->next) {
+            if (p) sputs(&o, "alias ");
+            if (p && x->name[0] == '-') sputs(&o, "-- ");
+            sputs(&o, x->name);
+            sputc(&o, '=');
+            put_quoted(&o, x->val);
+            sputc(&o, '\n');
+        }
+    }
+    for (; a < argc; a++) {
+        const char* s = argv[a];
+        const char* eq = strchr(s, '=');
+        int n = eq ? (int)(eq - s) : (int)strlen(s);
+        if (eq) {
+            if (!is_alias_name(s, n)) {
+                say("alias: %.*s: not a name an alias can have", n, s);
+                st = 1;
+                continue;
+            }
+            alias_set(s, n, eq + 1);
+            continue;
+        }
+        alias_t* x = alias_find(s, n);
+        if (!x) {
+            say("alias: %s: not found", s);
+            st = 1;
+            continue;
+        }
+        sputs(&o, x->name);
+        sputc(&o, '=');
+        put_quoted(&o, x->val);
+        sputc(&o, '\n');
+    }
+    if (o.n) bout(1, o.s, o.n);
+    free(o.s);
+    return st;
+}
+
+static int b_unalias(int argc, char** argv) {
+    int a = 1;
+    if (a < argc && !strcmp(argv[a], "-a")) {
+        while (aliases) alias_drop(aliases->name);
+        return 0;
+    }
+    if (a < argc && !strcmp(argv[a], "--")) a++;
+    int st = 0;
+    for (; a < argc; a++) {
+        if (alias_drop(argv[a]) < 0) {
+            say("unalias: %s: not found", argv[a]);
+            st = 1;
+        }
+    }
+    return st;
+}
+
+static int b_type(int argc, char** argv) {
+    int a = 1;
+    if (a < argc && !strcmp(argv[a], "--")) a++;
+    return describe(argc - a, argv + a, 1, "type");
+}
+
+// command [-p] name [args]: name run as a builtin or a program, not a
+// function, and not as a special builtin (its assignments go, an error
+// does not end the shell). -v and -V: what it would run.
+static int b_command(int argc, char** argv) {
+    int a = 1, desc = 0;
+    for (; a < argc && argv[a][0] == '-' && argv[a][1]; a++) {
+        if (!strcmp(argv[a], "--")) {
+            a++;
+            break;
+        }
+        for (const char* o = argv[a] + 1; *o; o++) {
+            if (*o == 'v' || *o == 'V') desc = *o;
+            else if (*o != 'p') {
+                say("command: -%c: no such option", *o);
+                return 2;
+            }
+        }
+    }
+    if (desc) return describe(argc - a, argv + a, desc == 'V', "command");
+    if (a >= argc) return 0;
+    const sh_builtin_t* b = core_find(argv[a]);
+    if (!b) b = ext_find(argv[a]);
+    if (b) return b->fn(argc - a, argv + a);
+    return run_argv(argv + a);
+}
+
 static int b_run(int argc, char** argv) {
     if (argc < 2) {
         say("run: needs a program");
@@ -4804,15 +5245,17 @@ static const sh_builtin_t core[] = {
     { ":", SHB_PURE | SHB_SPECIAL, b_true, "", "do nothing, successfully" },
     { ".", SHB_SPECIAL, b_dot, "<file> [args]", "run the commands in a file, in this shell" },
     { "[", SHB_PURE, b_test, "<test> ]", "the same as test" },
+    { "alias", 0, b_alias, "[-p] [name[=value]]", "give a command a short name, or list those given" },
     { "bg", 0, b_bg, "[%job]", "let a stopped job go on, in the background" },
     { "break", SHB_SPECIAL, b_break, "[n]", "leave the loop (or n loops)" },
-    { "cd", 0, b_cd, "[dir]", "change directory (alone: the root; -: the one before)" },
+    { "cd", 0, b_cd, "[dir]", "change directory (alone: $HOME, or the root; -: the one before)" },
+    { "command", 0, b_command, "[-v|-V] <name> [args]", "run a builtin or program, not a function; -v, -V: say what it is" },
     { "continue", SHB_SPECIAL, b_continue, "[n]", "go on with the loop's next round" },
     { "echo", SHB_PURE, b_echo, "[-neE] [text]", "write the words" },
     { "eval", SHB_SPECIAL, b_eval, "[text]", "run the words as commands" },
     { "exec", SHB_SPECIAL, b_exec, "[prog [args]]", "run a program and end; alone, keep its redirections" },
     { "exit", SHB_SPECIAL, b_exit, "[status]", "end this shell" },
-    { "export", SHB_SPECIAL, b_export, "[name[=value]]", "pass variables on to the programs it starts" },
+    { "export", SHB_SPECIAL, b_export, "[-p] [name[=value]]", "pass variables on to the programs it starts" },
     { "false", SHB_PURE, b_false, "", "fail" },
     { "fg", 0, b_fg, "[%job]", "bring a job to the foreground, going on if it was stopped" },
     { "getopts", 0, b_getopts, "<optstring> <name> [args]", "take the next option from the arguments" },
@@ -4821,6 +5264,7 @@ static const sh_builtin_t core[] = {
     { "printf", SHB_PURE, b_printf, "<format> [args]", "write formatted text" },
     { "pwd", SHB_PURE, b_pwd, "", "show the current directory" },
     { "read", 0, b_read, "[-r] [names]", "read a line into variables" },
+    { "readonly", SHB_SPECIAL, b_readonly, "[-p] [name[=value]]", "make variables read-only" },
     { "return", SHB_SPECIAL, b_return, "[status]", "leave the function" },
     { "run", 0, b_run, "<prog> [args]", "run a program, not a command of the same name" },
     { "set", SHB_SPECIAL, b_set, "[-euxf] [-o opt] [-- args]", "set options or the arguments; alone, list variables" },
@@ -4828,6 +5272,8 @@ static const sh_builtin_t core[] = {
     { "test", SHB_PURE, b_test, "<test>", "check files, text and numbers" },
     { "trap", SHB_SPECIAL, b_trap, "[-p] [action] signals", "run commands when a signal comes, or EXIT" },
     { "true", SHB_PURE, b_true, "", "succeed" },
+    { "type", SHB_PURE, b_type, "<names>", "say what each name is: keyword, function, builtin or program" },
+    { "unalias", 0, b_unalias, "[-a] names", "forget aliases (-a: all)" },
     { "unset", SHB_SPECIAL, b_unset, "[-f] names", "forget variables (-f: functions)" },
     { "wait", 0, b_wait, "[ids|%job]", "wait for commands started with &" },
 };
@@ -4871,8 +5317,13 @@ int sh_main(const sh_front_t* front, int argc, char** argv) {
         int eq = 0;
         while ((*e)[eq] && (*e)[eq] != '=') eq++;
         if (!(*e)[eq] || !is_name(*e, eq)) continue;
-        vsetn(*e, eq, *e + eq + 1);
+        vput(*e, eq, *e + eq + 1);
         vfind(*e, eq)->exported = 1;
+    }
+    char cwd[PBUF];
+    if (shos_getcwd(cwd, sizeof cwd) >= 0) {  // as bash and dash: the real one, exported
+        vset("PWD", cwd);
+        vfind("PWD", 3)->exported = 1;
     }
     vset("OPTIND", "1");
     set_params(0, 0);

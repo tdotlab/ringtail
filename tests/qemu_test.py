@@ -3411,6 +3411,25 @@ def gnu_text_tests(m, t):
     run("unset EV EX")
     t.check("unset takes a variable out of the environment", st("env | grep -c '^EV='") == ("0", 1), rr("env"))
 
+    # ---- the shell's ~, cd alone, command and type, readonly, aliases ----
+    t.check("with no HOME, ~ is the root (and ~/x is //x, as bash has it with HOME=/)", rr("echo ~ ~/x") == "/ //x", rr("echo ~ ~/x"))
+    t.check("cd alone goes to the root", rr("(mkdir hd; cd hd; cd; pwd); rmdir hd") == "/", rr("pwd"))
+    t.check("the shell keeps $PWD", rr("(cd /; echo $PWD)") == "/", rr("echo $PWD"))
+    t.check("command -v finds a program in the root, PATH or not", rr("command -v ls") == "/ls", rr("command -v ls"))
+    t.check("type says what each name is",
+            rr("type ls cd if") == "ls is /ls\ncd is a shell builtin\nif is a shell keyword", rr("type ls cd if"))
+    t.check("readonly -p lists them", rr("(readonly RO=1; readonly -p)") == "readonly RO='1'", rr("(readonly RO=1; readonly -p)"))
+    run("echo 'readonly R=1; R=2; echo no' > ro.sh")
+    out, rc = st("./ro.sh")
+    t.check("a script that sets a read-only variable stops", "readonly variable" in out and "no" not in out.split("\n") and rc == 2, (out, rc))
+    run("rm ro.sh")
+    run("alias hi='echo hello '")
+    t.check("an alias works from the next line", rr("hi there") == "hello there", rr("hi there"))
+    run("alias there=world")
+    t.check("an alias ending in a blank lets the next word be one", rr("hi there") == "hello world", rr("hi there"))
+    run("unalias hi there")
+    t.check("unalias forgets them", rr("alias") == "", rr("alias"))
+
     # ---- v0.32.0: du: the directories, the errors, and the cluster rounding the generated cases leave out ----
     def sized(path, n):
         run(f"yes | head -c {n} > {path}")

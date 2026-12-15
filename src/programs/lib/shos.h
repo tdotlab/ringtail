@@ -41,6 +41,9 @@ int shos_stat(const char* path, long* size);
 // The next entry of directory path after *cursor (0 to start): 1 with
 // its name, 0 at the end, or -errno.
 int shos_readdir(const char* path, int* cursor, char* name, size_t size, int* isdir);
+// Where the program name would be started from (path: the shell's
+// PATH, or 0), into out: 1, or 0 if there is none.
+int shos_which(const char* name, const char* path, char* out, size_t size);
 int shos_chdir(const char* path);
 int shos_getcwd(char* buf, size_t size);
 int shos_getpid(void);

@@ -357,11 +357,6 @@ that POSIX wants the leftmost-longest match, which a plain backtracker
 difference in what it replaces. How to keep POSIX semantics, and how to
 bound the time, is the design.
 
-**The rest of the shell.** The language (`shcore.c`) is POSIX shell
-without `command`/`type`, `readonly`, aliases and `~`. Add each with cases
-in `tests/gen_sh_cases.py`, regenerated against bash --posix, and a QEMU
-case where the console matters. None needs the kernel.
-
 **A resolver cache.** The resolver is a library linked into each program,
 so a cache there only lives as long as one program. A cache worth having is
 shared, which means the kernel or a daemon, and TTLs against a clock that
