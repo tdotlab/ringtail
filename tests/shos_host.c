@@ -250,10 +250,22 @@ int shos_exec(const char* path, char* const* argv, char* const* env) {
 
 char* const* shos_environ(void) { return environ; }
 
+// Ringtail keeps an ended task's status for whoever asks again, as its
+// shell expects (a job's end is noticed, then wait $! asks); so does this.
+static struct { int id, st; } reaped[64];
+static int reaped_pos;
+
 int shos_wait(int id, int* sig) {
-    int st;
+    int st = -1;
+    for (int i = 0; i < 64; i++)
+        if (reaped[i].id == id && id > 0) st = reaped[i].st;
+    if (st < 0) {
+        if (waitpid(id, &st, 0) < 0) return -errno;
+        reaped[reaped_pos].id = id;
+        reaped[reaped_pos].st = st;
+        reaped_pos = (reaped_pos + 1) % 64;
+    }
     *sig = 0;
-    if (waitpid(id, &st, 0) < 0) return -errno;
     if (WIFSIGNALED(st)) {
         *sig = WTERMSIG(st);
         return 128 + *sig;
@@ -262,12 +274,16 @@ int shos_wait(int id, int* sig) {
 }
 
 void shos_job_done(int lead) { (void)lead; }
-// The host test has no job control: a job never stops, and counts as
-// ended (shos_wait is what waits for its tasks).
+// The host test has no job control: a job never stops, and has ended
+// once its leader has (looked at without taking its status).
 int shos_job_wait(int lead, int flags, int* sig) {
-    (void)lead;
-    (void)flags;
     *sig = 0;
-    return SHW_ENDED;
+    for (int i = 0; i < 64; i++)
+        if (reaped[i].id == lead && lead > 0) return SHW_ENDED;
+    siginfo_t si;
+    si.si_pid = 0;
+    if (waitid(P_PID, (id_t)lead, &si, WEXITED | WNOWAIT | ((flags & SHW_NOHANG) ? WNOHANG : 0)) < 0)
+        return errno == EINTR ? -EINTR : -ESRCH;
+    return si.si_pid ? SHW_ENDED : 0;
 }
 int shos_tty_fg(int lead) { (void)lead; return 0; }

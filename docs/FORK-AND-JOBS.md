@@ -231,12 +231,14 @@ the README's shell paragraph and Limits.
 
 As built: job control is for the interactive shell only, so there are no
 `gen_sh_cases.py` cases (bash's `set -m` output is not what a script
-sees here); the tests are the job-control block in `qemu_test.py`. A
-foreground job that stops ends the rest of the command line, there are
-no `Done` lines, the table holds 32 jobs and forgets the oldest, and
-`wait` with no arguments also waits for a stopped job until Ctrl+C. A
-stage of a pipeline that the shell runs itself (a loop, a function) can
-still block if the program it writes to is stopped. saklas ignores
+sees here); the tests are the job-control block in `qemu_test.py`. The
+table holds 32 jobs and forgets the oldest. Four gaps left at first were
+closed later, as bash does them: a stop goes on with the rest of the
+command line but leaves every loop (`fg_wait`); an ended job is said
+(`Done`, `Done(3)`, `Terminated`) at the next prompt or by `jobs`; `wait`
+passes over a stopped job, and `bg` sets `$!`; and the one pipeline stage
+the shell ran itself, a builtin at the head, is forked into the job when
+interactive, so it cannot block on a stopped reader. saklas ignores
 SIGTSTP, SIGTTIN and SIGTTOU once it knows it is interactive, and every
 program it starts gets them at the default again, since spawn does not
 pass signal actions on.

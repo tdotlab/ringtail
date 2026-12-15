@@ -694,7 +694,8 @@ background is spawned and runs as itself, so `tasks` and `kill` see it.
 `src/programs/lib/shcore.c`, apart from the console, so the host test
 (`tests/test_sh.c`) can check it against bash --posix on some 680 scripts.
 Ctrl+C stops every program in a pipeline, and Ctrl+Z stops the lot and
-gives the prompt back. `jobs` lists what is stopped or running in the
+gives the prompt back once the rest of the command line has run, as in
+bash (a loop the stopped command was in is left, not gone on with). `jobs` lists what is stopped or running in the
 background (`jobs -l` adds the task ids), `fg` brings a job back to the
 foreground and `bg` lets a stopped one go on behind the prompt. A job is
 `%n` by its number, `%+` or `%%` for the current one (the one stopped
@@ -702,8 +703,11 @@ last, or if none is stopped the one started last), `%-` for the one
 before it, or `%text` for the one whose command starts with text; `kill
 %job` signals all of it (and continues it if it was stopped, so the
 signal can end it), and `wait %job` waits for it. A job started with `&`
-says `[n] task id started in the background`, and one that stops behind
-the prompt is reported before the next one. `exit` with a job stopped
+says `[n] task id started in the background` and puts its id in `$!`
+(`bg` does the same), and one that stops or ends behind the prompt is
+reported before the next one (`Done`, `Done(3)`, `Terminated`), as is one
+that ended when `jobs` next lists it. `wait` passes over a stopped job,
+saying so. `exit` with a job stopped
 only warns; a second `exit` goes, and the stopped jobs are hung up. `tasks` lists what is running and
 `kill <id>` sends it SIGTERM (`kill -9 <id>`, `kill -KILL <id>`, or any
 signal by name or number; `kill -l` lists them); `cpus` shows which CPU runs what. The file commands (`ls`, `cat`, `echo`, `touch`, `rm`,
@@ -865,11 +869,8 @@ drives. `factor` stops at 2^64-1, where GNU's goes on to bigger numbers: a bigge
 The shell is POSIX shell. Nothing sets `HOME`, so until you do, `~` and
 `cd` alone mean the root; `~user` stays as typed, there being no users.
 A program is looked for in the root directory whatever `PATH` says,
-and `command -v` and `type` say the same. Its job control is
-smaller than bash's: a stop ends the rest of the command line (with `a;
-b`, stopping `a` means `b` never runs), nothing says `Done` when a
-background job ends, it remembers 32 jobs and forgets the oldest, and
-`wait` with no arguments waits for a stopped job too, until Ctrl+C.
+and `command -v` and `type` say the same. Its job control
+remembers 32 jobs and forgets the oldest.
 A program's environment holds at most 64 variables and 3072 bytes of
 them; past that it will not start (E2BIG). A signal the shell traps
 with `trap '' SIG` stays ignored in the programs it starts, as POSIX

@@ -2949,6 +2949,9 @@ fail:
 // ---- Programs and shells of their own ----
 
 // Waits for a task: its status, 128 + the signal if one ended it.
+// report: say a signal that ended it (once a command line); 2, a stage
+// before a pipeline's last, whose SIGPIPE is no news and must not hide
+// the status of the line.
 // stoppable: a Ctrl+C at the prompt, or a signal trap catches, stops the
 // waiting (wait), with 128 + that signal.
 static int wait_cut;  // wait_task stopped waiting: the task goes on
@@ -2963,7 +2966,7 @@ static int wait_task(int id, int report, int stoppable) {
     }
     if (st < 0) return 127;
     if (!sig) return st;
-    if (report && S.interactive && !S.sig_reported) {
+    if (report && S.interactive && !S.sig_reported && !(report == 2 && sig == SIG_PIPE)) {
         S.sig_reported = 1;
         if (S.front && S.front->report_signal) S.front->report_signal(sig);
     }
@@ -2975,8 +2978,11 @@ static int wait_task(int id, int report, int stoppable) {
 
 // A job that was stopped in the foreground (Ctrl+Z), or started with &.
 // jobs, fg, bg and kill %n find them here. A job whose tasks have all
-// ended is dropped without a word, at the next prompt.
+// ended stays until it has been said (Done) at a prompt, or by jobs.
 #define MAX_JOBS 32
+#define SIG_HUP 1
+#define SIG_KILL 9
+#define SIG_TERM 15
 #define SIG_CONT 18
 #define SIG_TSTP 20
 typedef struct {
@@ -2986,6 +2992,9 @@ typedef struct {
     int stopped;
     int used;     // when it last stopped, or was started or continued
     char* text;   // the command, as typed
+    int sig;      // the signal that stopped it
+    int ended;    // none of its tasks is alive; status is last's
+    int status;
 } job_t;
 static job_t jobs[MAX_JOBS];
 static int njobs, job_clock;
@@ -3008,7 +3017,7 @@ static int job_add(int lead, int last, char* text, int stopped) {
     int num = 1;
     for (int k = 0; k < njobs; k++)
         if (jobs[k].num >= num) num = jobs[k].num + 1;
-    jobs[njobs] = (job_t){ num, lead, last, stopped, ++job_clock, text };
+    jobs[njobs] = (job_t){ num, lead, last, stopped, ++job_clock, text, SIG_TSTP, 0, 0 };
     return njobs++;
 }
 
@@ -3026,15 +3035,37 @@ static int job_current(int skip) {
     return best;
 }
 
+// What a job is doing, as jobs says it: Running, Stopped, or how it
+// ended (Done, Done(3) for a failure as POSIX writes it, or the signal).
+// How a job that ended went, as bash says it: the signal that ended it,
+// or Done, with the status when it is not 0.
+static const char* const sig_said[] = {
+    [SIG_HUP] = "Hangup", [SIG_INT] = "Interrupt", [3] = "Quit", [4] = "Illegal instruction",
+    [6] = "Aborted", [7] = "Bus error", [8] = "Floating point exception", [SIG_KILL] = "Killed",
+    [10] = "User defined signal 1", [11] = "Segmentation fault", [12] = "User defined signal 2",
+    [14] = "Alarm clock", [SIG_TERM] = "Terminated",
+};
+
+static const char* job_state(int k, char* b, size_t size) {
+    if (!jobs[k].ended) return jobs[k].stopped ? "Stopped" : "Running";
+    int sig = jobs[k].sig, st = jobs[k].status;
+    if (sig > 0 && sig < (int)(sizeof sig_said / sizeof *sig_said) && sig_said[sig]) return sig_said[sig];
+    if (sig > 0) snprintf(b, size, "Signal %d", sig);
+    else if (st) snprintf(b, size, "Done(%d)", st);
+    else return "Done";
+    return b;
+}
+
 static void job_line(int k, int ids, str_t* o) {
     int cur = job_current(-1);
     char mark = k == cur ? '+' : cur >= 0 && k == job_current(cur) ? '-' : ' ';
-    char b[48];
-    if (ids) snprintf(b, sizeof b, "[%d]%c %d  %-7s  ", jobs[k].num, mark, jobs[k].lead, jobs[k].stopped ? "Stopped" : "Running");
-    else snprintf(b, sizeof b, "[%d]%c  %-7s  ", jobs[k].num, mark, jobs[k].stopped ? "Stopped" : "Running");
+    char b[48], w[16];
+    const char* state = job_state(k, w, sizeof w);
+    if (ids) snprintf(b, sizeof b, "[%d]%c %d  %-7s  ", jobs[k].num, mark, jobs[k].lead, state);
+    else snprintf(b, sizeof b, "[%d]%c  %-7s  ", jobs[k].num, mark, state);
     sputs(o, b);
     sputs(o, jobs[k].text);
-    if (!jobs[k].stopped) sputs(o, " &");
+    if (!jobs[k].stopped && !jobs[k].ended) sputs(o, " &");
     sputc(o, '\n');
 }
 
@@ -3072,8 +3103,11 @@ static char* job_text(node_t* x, char** argv) {
 // Waits for job lead, in the foreground, to end or stop. 1: it ended,
 // and the caller waits for its tasks (which have ended) and takes the
 // terminal back as before. 0: it stopped. The terminal is the shell's
-// again, the job is in the table, said so, and *st is 128 + the signal;
-// what was left of the command line is not run, as after Ctrl+C.
+// again, the job is in the table, said so, and *st is 128 + the signal.
+// The command line goes on with what follows, as bash's does, except
+// that every loop it is in is left (else Ctrl+Z on a loop would only
+// stop the program the loop is running, and the loop would start the
+// next).
 static int fg_wait(int lead, int last, node_t* x, char** argv, int* st) {
     for (;;) {
         int sig = 0, r = shos_job_wait(lead, 0, &sig);
@@ -3083,44 +3117,70 @@ static int fg_wait(int lead, int last, node_t* x, char** argv, int* st) {
         int k = job_of(lead);
         if (k < 0) k = job_add(lead, last, job_text(x, argv), 1);
         jobs[k].stopped = 1;
+        jobs[k].sig = sig;
         jobs[k].used = ++job_clock;
         if (sig == SIG_TSTP) shos_write(2, "^Z\n", 3);
         say_job(k);
         S.sig_reported = 1;
-        if (!S.ctl) S.ctl = CTL_INTR;
+        if (!S.ctl && S.loops) {
+            S.ctl = CTL_BREAK;
+            S.ctln = S.loops;
+        }
         *st = 128 + sig;
         return 0;
     }
 }
 
-// What the jobs did since last asked: one that stopped is said, one that
-// ended is dropped. say 0: nothing is said (jobs lists them anyway).
-static void jobs_update(int say) {
-    for (int k = 0; k < njobs;) {
-        int sig, r, gone = 0;
-        while ((r = shos_job_wait(jobs[k].lead, SHW_NOHANG, &sig)) > 0 || r == -E_INTR) {
-            if (r == SHW_STOPPED) {
-                jobs[k].stopped = 1;
-                jobs[k].used = ++job_clock;
-                if (say) say_job(k);
-            } else if (r == SHW_CONTINUED) {
-                jobs[k].stopped = 0;
-            } else if (r == SHW_ENDED) {
-                gone = 1;
-                break;
-            }
+// What job k did since last asked. A stop is said if say; an end is
+// marked, with the status of the job's last task.
+static void job_poll(int k, int say) {
+    int sig, r;
+    if (jobs[k].ended) return;
+    while ((r = shos_job_wait(jobs[k].lead, SHW_NOHANG, &sig)) > 0 || r == -E_INTR) {
+        if (r == SHW_STOPPED) {
+            jobs[k].stopped = 1;
+            jobs[k].sig = sig;
+            jobs[k].used = ++job_clock;
+            if (say) say_job(k);
+        } else if (r == SHW_CONTINUED) {
+            jobs[k].stopped = 0;
+        } else if (r == SHW_ENDED) {
+            break;
         }
-        if (gone || r < 0) job_del(k);
-        else k++;
+    }
+    if (r == 0) return;
+    int st;  // it has ended, so this does not wait; nor does it take the status from wait
+    while ((st = shos_wait(jobs[k].last, &sig)) == -E_INTR) {}
+    jobs[k].ended = 1;
+    jobs[k].stopped = 0;
+    jobs[k].status = st < 0 ? 0 : st;
+    jobs[k].sig = st < 0 ? 0 : sig;  // what ended it, now: no stop is to come
+}
+
+// What the jobs did since last asked. JOBS_SAY (at the prompt): a job
+// that stopped or ended is said, and one that ended dropped. JOBS_QUIET:
+// the same, saying nothing. JOBS_KEEP: an ended job stays, marked, for
+// the caller (jobs says it; wait and fg leave it to the prompt).
+enum { JOBS_QUIET, JOBS_SAY, JOBS_KEEP };
+static void jobs_update(int how) {
+    for (int k = 0; k < njobs; k++) job_poll(k, how == JOBS_SAY);
+    if (how == JOBS_KEEP) return;
+    for (int k = 0; k < njobs;) {
+        if (!jobs[k].ended) {
+            k++;
+            continue;
+        }
+        if (how == JOBS_SAY) say_job(k);
+        job_del(k);
     }
 }
 
-void sh_jobs_notify(void) { jobs_update(1); }
+void sh_jobs_notify(void) { jobs_update(JOBS_SAY); }
 
 // The job a %spec names (%n, %%, %+, %-, or %text: the one whose command
 // starts with text): its index, or -1 having said why.
 static int job_spec(const char* who, const char* spec) {
-    jobs_update(0);
+    jobs_update(JOBS_KEEP);
     const char* s = spec[0] == '%' ? spec + 1 : spec;
     int k = -1, cur = job_current(-1);
     int64_t n;
@@ -3644,7 +3704,9 @@ done:
 // ---- Pipelines, lists, compound commands ----
 
 // x can run inside the shell as the first command of a pipeline: one of
-// its commands that only writes.
+// its commands that only writes. Not with job control (at the prompt):
+// there the shell is no part of the pipeline's job, so Ctrl+Z would not
+// stop it, and it could block writing to a stopped reader.
 static int pure_stage(node_t* x) {
     if (x->kind != N_SIMPLE || !x->words || x->assigns || x->redirs) return 0;
     word_t* w = x->words;
@@ -3678,7 +3740,7 @@ static int run_stages(node_t* x) {
                 break;
             }
         }
-        if (k == 0 && c->next && pure_stage(c)) {
+        if (k == 0 && c->next && !fg && pure_stage(c)) {
             def = c;  // it runs once the rest have started, to have a reader
             def_fd = p[1];
         } else {
@@ -3715,7 +3777,7 @@ static int run_stages(node_t* x) {
     if (fg && lead && !fg_wait(lead, ids[n - 1] >= 0 ? ids[n - 1] : lead, x, 0, &st)) return st;
     for (k = 0; k < n; k++) {
         if (ids[k] < 0) continue;
-        int s = wait_task(ids[k], 1, 0);
+        int s = wait_task(ids[k], k == n - 1 ? 1 : 2, 0);
         if (k == n - 1) st = s;
     }
     if (fg && lead) shos_job_done(lead);
@@ -3755,17 +3817,22 @@ static int run_andor(node_t* x) {
     return st;
 }
 
-static int run_bg(node_t* c) {
-    int fds[3] = { 0, 1, 2 }, st;
-    int how = S.interactive ? SHJ_NEW_BG : SHJ_SAME;
-    int id = spawn_apart(c, fds, how, 0, &st);
-    if (id < 0) return S.ctl ? st : 0;
+// Task id runs in the background now: it is $!, and wait waits for it.
+static void bg_remember(int id) {
     S.bg = id;
     if (S.nbg == MAX_BG) {
         memmove(S.bgids, S.bgids + 1, (MAX_BG - 1) * sizeof *S.bgids);
         S.nbg--;
     }
     S.bgids[S.nbg++] = id;
+}
+
+static int run_bg(node_t* c) {
+    int fds[3] = { 0, 1, 2 }, st;
+    int how = S.interactive ? SHJ_NEW_BG : SHJ_SAME;
+    int id = spawn_apart(c, fds, how, 0, &st);
+    if (id < 0) return S.ctl ? st : 0;
+    bg_remember(id);
     if (S.interactive) {
         int k = job_add(id, id, job_text(c, 0), 0);
         char b[64];
@@ -4323,7 +4390,7 @@ static int b_exit(int argc, char** argv) {
     // job would be hung up. Another exit before the jobs change goes.
     static int warned = -1;
     if (S.interactive) {
-        jobs_update(0);
+        jobs_update(JOBS_QUIET);
         int stopped = 0;
         for (int k = 0; k < njobs; k++) stopped += jobs[k].stopped;
         if (stopped && warned != job_clock) {
@@ -4893,16 +4960,65 @@ static int b_getopts(int argc, char** argv) {
     return 0;
 }
 
-static int b_wait(int argc, char** argv) {
-    if (argc == 1) {
-        while (S.nbg && !stop()) {
-            int id = S.bgids[0];
-            int st = wait_task(id, 0, 1);
-            if (wait_cut) return st;
-            bg_forget(0);
-            int k = job_of(id);
-            if (k >= 0 && !stop()) job_del(k);
+// The job task id is the leader or last task of, or -1.
+static int job_with(int id) {
+    for (int k = 0; k < njobs; k++)
+        if (jobs[k].lead == id || jobs[k].last == id) return k;
+    return -1;
+}
+
+static int bg_index(int id) {
+    for (int k = 0; k < S.nbg; k++)
+        if (S.bgids[k] == id) return k;
+    return -1;
+}
+
+// For wait: waits for task id, run in the background, to end: its status.
+// A job that is or becomes stopped is not waited for, as with bash: wait
+// says so and gives 128 + the signal, with *stopped set. (So with job
+// control it waits for the job, every task of it, which is what a stop
+// is told by.)
+static int wait_bg(int id, int* stopped) {
+    *stopped = 0;
+    wait_cut = 0;
+    int k = job_with(id);
+    while (k >= 0 && !jobs[k].ended) {
+        if (jobs[k].stopped) {
+            say("wait: job %d is stopped", jobs[k].num);
+            *stopped = 1;
+            return 128 + jobs[k].sig;
         }
+        int sig = 0, r = shos_job_wait(jobs[k].lead, 0, &sig);
+        if (r == -E_INTR) {
+            wait_cut = 1;
+            if (sh_interrupted) return 128 + SIG_INT;
+            if (sh_trap_any && !in_trap) return 128 + trap_sig();
+            wait_cut = 0;
+        } else if (r == SHW_STOPPED) {
+            jobs[k].stopped = 1;
+            jobs[k].sig = sig;
+            jobs[k].used = ++job_clock;
+        } else if (r == SHW_CONTINUED) {
+            jobs[k].stopped = 0;
+        } else {
+            break;  // ended (the prompt says Done), or not known
+        }
+    }
+    return wait_task(id, 0, 1);
+}
+
+static int b_wait(int argc, char** argv) {
+    if (S.interactive) jobs_update(JOBS_KEEP);
+    if (argc == 1) {
+        for (int i = 0; i < S.nbg && !stop();) {
+            int stopped, st = wait_bg(S.bgids[i], &stopped);
+            if (wait_cut) return st;
+            if (stopped) i++;
+            else bg_forget(i);
+        }
+        for (int k = 0; k < njobs && !stop(); k++)  // stopped in the foreground
+            if (jobs[k].stopped && bg_index(jobs[k].lead) < 0 && bg_index(jobs[k].last) < 0)
+                say("wait: job %d is stopped", jobs[k].num);
         return 0;
     }
     int st = 0;
@@ -4914,22 +5030,22 @@ static int b_wait(int argc, char** argv) {
                 st = 127;
                 continue;
             }
-            id = jobs[j].lead;
+            id = bg_index(jobs[j].lead) >= 0 ? jobs[j].lead : jobs[j].last;
         } else if (parse_int(argv[a], &id) || id <= 0) {
             say("wait: %s: not a task id", argv[a]);
             st = 2;
             continue;
         }
-        int k = 0;
-        while (k < S.nbg && S.bgids[k] != id) k++;
-        if (k == S.nbg) {
+        int j = job_with((int)id);
+        if (bg_index((int)id) < 0 && (j < 0 || !jobs[j].stopped)) {
             st = 127;
             continue;
         }
-        st = wait_task((int)id, 0, 1);
+        int stopped;
+        st = wait_bg((int)id, &stopped);
         if (wait_cut) return st;
-        bg_forget(k);
-        if ((k = job_of((int)id)) >= 0 && !stop()) job_del(k);
+        int k = bg_index((int)id);
+        if (!stopped && k >= 0) bg_forget(k);
     }
     return st;
 }
@@ -4944,7 +5060,12 @@ static int job_arg(int argc, char** argv) {
         say("%s: one job at a time", argv[0]);
         return -1;
     }
-    return job_spec(argv[0], argc == 2 ? argv[1] : "%+");
+    int k = job_spec(argv[0], argc == 2 ? argv[1] : "%+");
+    if (k >= 0 && jobs[k].ended) {
+        say("%s: job %d has ended", argv[0], jobs[k].num);
+        return -1;
+    }
+    return k;
 }
 
 static int b_jobs(int argc, char** argv) {
@@ -4953,12 +5074,14 @@ static int b_jobs(int argc, char** argv) {
         say("jobs: only -l");
         return 2;
     }
-    jobs_update(0);
+    jobs_update(JOBS_KEEP);
     str_t o = { 0, 0, 0 };
     sput(&o, "", 0);
     for (int k = 0; k < njobs; k++) job_line(k, ids, &o);
     bout(1, o.s, o.n);
     free(o.s);
+    for (int k = njobs - 1; k >= 0; k--)  // said, so done with
+        if (jobs[k].ended) job_del(k);
     return 0;
 }
 
@@ -4981,8 +5104,8 @@ static int b_fg(int argc, char** argv) {
     jobs[k].used = ++job_clock;
     if (!fg_wait(lead, last, 0, 0, &st)) return st;
     if ((k = job_of(lead)) >= 0) job_del(k);
-    for (k = 0; k < S.nbg && S.bgids[k] != lead; k++) {}
-    if (k < S.nbg) bg_forget(k);
+    if ((k = bg_index(lead)) >= 0) bg_forget(k);
+    if ((k = bg_index(last)) >= 0) bg_forget(k);
     st = wait_task(last, 1, 0);
     shos_job_done(lead);
     return st;
@@ -5000,6 +5123,7 @@ static int b_bg(int argc, char** argv) {
         jobs[k].stopped = 0;
         jobs[k].used = ++job_clock;
     }
+    if (bg_index(jobs[k].lead) < 0 && bg_index(jobs[k].last) < 0) bg_remember(jobs[k].last);
     str_t o = { 0, 0, 0 };
     job_line(k, 0, &o);
     bout(1, o.s, o.n);

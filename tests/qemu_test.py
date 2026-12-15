@@ -1363,7 +1363,7 @@ def tests(m, t):
         out = m.expect(both(rb"got SIGINT"), 5)
         time.sleep(0.5)
         tasks = m.run("tasks")
-        t.check("and kill -sigint ends it, by its handler", "Sent SIGINT" in out and "sigtest" not in tasks, (out, tasks))
+        t.check("and kill -sigint ends it, by its handler", "Sent SIGINT" in out and not re.search(r"^\s*\d+\s+\d+\s+user .*sigtest", tasks, re.M), (out, tasks))
     # A fault says what it was itself, so the shell adds nothing; a fault
     # signal sent by kill is no fault, and the kernel says that instead.
     out = m.run("sleep 30 &")
@@ -1445,7 +1445,11 @@ def tests(m, t):
     out = m.run("kill %sleep")
     time.sleep(0.5)
     jobs = m.run("jobs")
-    t.check("kill %prefix ends it", "Sent SIGTERM to job %sleep" in out and "sleep" not in jobs, (out, jobs))
+    t.check("kill %prefix ends it, and the job is said Terminated",
+            "Sent SIGTERM to job %sleep" in out and re.search(r"\]\+\s+Terminated\s+sleep 30\n", out + jobs), (out, jobs))
+    again = m.run("jobs")
+    t.check("an ended job is said once, then forgotten",
+            (out + jobs).count("Terminated") == 1 and "sleep" not in again, (out, jobs, again))
 
     # A job in the background that reads the terminal or sets its mode
     # is stopped (SIGTTIN, SIGTTOU), and goes on in the foreground.
@@ -1478,15 +1482,84 @@ def tests(m, t):
     out = m.run("jobs")
     t.check("the newest job is the current one, the one before it the previous",
             re.search(r"\[1\]-\s+Running\s+sleep 30 &\n\[2\]\+\s+Running\s+sleep 31 &", out), out)
-    m.run("kill %-")
+    said = m.run("kill %-")
     time.sleep(0.5)
     out = m.run("jobs")
-    t.check("kill %- ends the previous job", "sleep 30" not in out and "sleep 31" in out, out)
+    t.check("kill %- ends the previous job",
+            re.search(r"Terminated\s+sleep 30\n", said + out) and re.search(r"Running\s+sleep 31 &", out), (said, out))
     m.run("kill %2")
+    time.sleep(0.5)
+    m.run("jobs")
     out = m.run("kill %9")
     t.check("a job that is not there is said", "no such job" in out, out)
     out = m.run("fg")
     t.check("fg with no jobs says so", "no such job" in out or "no current job" in out, out)
+
+    # A stop goes on with the rest of the command line, as in bash, but
+    # leaves every loop it was in.
+    m.send("sleep 3; echo next\r")
+    time.sleep(0.7)
+    m.send("\x1a")
+    out = m.expect(PROMPT, 5)
+    t.check("after Ctrl+Z the command line goes on", re.search(r"Stopped\s+sleep 3\n(.*\n)*next\n", plain(out)), out)
+    m.run("kill %sleep")
+    m.send("for i in 1 2; do sleep 3; echo in $i; done; echo after\r")
+    time.sleep(0.7)
+    m.send("\x1a")
+    out = m.expect(PROMPT, 5)
+    t.check("and leaves the loop it stopped in", re.search(r"^after$", plain(out), re.M) and not re.search(r"^in 1$", plain(out), re.M), out)
+    time.sleep(0.5)
+    out = m.run("tasks")
+    t.check("starting no more of it", len(re.findall(r"\ssleep$", plain(out), re.M)) == 1, out)
+    m.run("kill %sleep")
+    time.sleep(0.5)
+    m.run("jobs")
+
+    # A job in the background is said when it ends, at the next prompt.
+    m.run("sleep 1 &")
+    m.run("(exit 3) &")
+    time.sleep(1.5)
+    out = m.run("true")
+    t.check("a background job is said Done when it ends", re.search(r"\[\d+\][-+ ]\s+Done\s+sleep 1\n", out), out)
+    t.check("with its status when that is not 0", re.search(r"\[\d+\][-+ ]\s+Done\(3\)\s+\(exit 3\)\n", out), out)
+    out = m.run("true")
+    t.check("once", "Done" not in out, out)
+    m.run("sleep 1 &")
+    time.sleep(1.5)
+    out = m.run("jobs")
+    t.check("jobs says a job that ended, once", out.count("Done") == 1 and re.search(r"Done\s+sleep 1\n", out), out)
+
+    # wait skips a stopped job, saying so, as bash does; bg puts the job
+    # it continues under $!.
+    m.send("sleep 30\r")
+    time.sleep(0.5)
+    m.send("\x1a")
+    m.expect(PROMPT, 5)
+    out = m.run("wait; echo w=$?")
+    t.check("wait does not wait for a stopped job", re.search(r"wait: job \d+ is stopped", out) and "w=0" in out, out)
+    out = m.run("wait %sleep; echo w=$?")
+    t.check("and wait %job says it stopped, by its status", "w=148" in out, out)
+    m.run("kill %sleep")
+    time.sleep(0.5)
+    m.run("jobs")
+    m.send("sleep 2\r")
+    time.sleep(0.5)
+    m.send("\x1a")
+    m.expect(PROMPT, 5)
+    m.run("bg")
+    out = m.run("wait $!; echo w=$?")
+    t.check("bg puts the job under $!, for wait", "w=0" in out, out)
+
+    # A builtin at the head of a pipeline runs in the job, so a stop
+    # holds it too and the shell gets its terminal back.
+    m.send("printf '%9000s\\n' x | { sleep 3; wc -c; }\r")
+    time.sleep(1)
+    m.send("\x1a")
+    out = m.expect(PROMPT, 5)
+    t.check("a builtin writing to a stopped pipeline gives the shell back", re.search(r"Stopped\s+printf", out), out)
+    m.send("fg\r")
+    out = m.expect(PROMPT, 10)
+    t.check("and goes on with fg", "9001" in out, out)
     m.send("sleep 30\r")
     time.sleep(0.5)
     m.send("\x1a")
@@ -2304,7 +2377,7 @@ def script_tests(m, t):
     t.check("return in a subshell ends only the subshell", out == "st 3", out)
     out = run("for i in $(seq 200); do (true) & done; wait; echo $(echo all) done")
     t.check("200 subshells in the background, then $( ) still works",
-            out.count("started in the background") == 200 and out.split("\n")[-1] == "all done", out[-300:])
+            out.count("started in the background") == 200 and "all done" in out.split("\n"), out[-300:])
 
     # exec replaces the shell: same task, nothing after it runs.
     out = run("sh -c 'echo $$; exec sh -c \"echo \\$\\$\"'")

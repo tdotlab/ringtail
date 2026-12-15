@@ -362,14 +362,6 @@ so a cache there only lives as long as one program. A cache worth having is
 shared, which means the kernel or a daemon, and TTLs against a clock that
 `sntp` can move.
 
-**Job control, what is left.** It works (`docs/FORK-AND-JOBS.md`, phases
-1 to 4). Short of bash: a stop ends the rest of the command line where
-bash goes on to the next command, nothing prints `Done` when a background
-job ends, `wait` with no arguments waits on a stopped job, and a pipeline
-stage the shell runs itself (a loop) is not a job of its own, so Ctrl+Z
-cannot stop it and it can block on a stopped reader. Each is small; the
-first and the last need care in `shcore.c`'s pipeline code.
-
 **Clock discipline and better time.** Several servers and a choice between
 them, slewing instead of stepping, NTS. Each is a trust and design call.
 
