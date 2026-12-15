@@ -62,7 +62,7 @@ static int child(const char* role) {
 // Starts this program as role on the slave, as its terminal.
 static int start(int slave, const char* role, int flags) {
     const char* argv[] = { "ptytest", role, 0 };
-    spawn_opts_t o = { flags, 0, { slave, slave, slave }, -1 };
+    spawn_opts_t o = { flags, 0, { slave, slave, slave }, -1, 0, 0 };
     return sys_spawn_opts("ptytest", argv, &o);
 }
 

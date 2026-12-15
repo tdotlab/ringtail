@@ -294,7 +294,7 @@ int task_create_kernel(const char* name, void (*entry)(void*), void* arg) {
 }
 
 int task_create_user(const char* name, uintptr_t pd, uintptr_t ip, uintptr_t sp,
-                     uintptr_t brk, int job, const int std[SPAWN_FDS], int held) {
+                     uintptr_t brk, int job, const int std[SPAWN_FDS], int held, unsigned sigign) {
     task_t* t = task_alloc(name);
     if (!t) { as_destroy(pd); return -ENOMEM; }
     t->user = 1;
@@ -303,6 +303,8 @@ int task_create_user(const char* name, uintptr_t pd, uintptr_t ip, uintptr_t sp,
     t->user_sp = sp;
     t->brk_start = t->brk = brk;
     t->job = job;
+    for (int sig = 1; sig < NSIG; sig++)
+        if (sigign & SIGBIT(sig) & ~SIG_UNCATCHABLE) t->sig_action[sig].handler = SIG_IGN;
     files_init_std(t);
     if (std) files_inherit(t, current, std);
     return task_start(t, held);

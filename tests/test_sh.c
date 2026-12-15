@@ -58,7 +58,9 @@ static int run(const char* dir, char** argv, const char* in, size_t inn, buf_t* 
         for (int fd = 3; fd < 1024; fd++) close(fd);
         if (chdir(dir) < 0) _exit(126);
         alarm(30);
-        execv(sh, argv);
+        // The environment the cases were recorded in (gen_sh_cases.py's ENV).
+        static char* const env[] = { "PATH=/usr/bin:/bin", "LC_ALL=C", 0 };
+        execve(sh, argv, env);
         _exit(127);
     }
     close(pin[0]);

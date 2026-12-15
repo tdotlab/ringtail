@@ -8,13 +8,13 @@ static void nap(int ms) { sys_pollfd(0, 0, ms); }
 
 static int spawn_role(const char* role, int in, int out) {
     const char* argv[] = { "stoptest", role, 0 };
-    spawn_opts_t o = { 0, 0, { in, out, -1 }, -1 };
+    spawn_opts_t o = { 0, 0, { in, out, -1 }, -1, 0, 0 };
     return sys_spawn_opts("stoptest", argv, &o);
 }
 
 static int spawn_job(const char* role, int out) {
     const char* argv[] = { "stoptest", role, 0 };
-    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, out, -1 }, -1 };
+    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, out, -1 }, -1, 0, 0 };
     return sys_spawn_opts("stoptest", argv, &o);
 }
 

@@ -213,7 +213,13 @@ the top of RAM down and zeroed when handed out.
 **Starting a program.** `sys_spawn` → `loader_spawn` (`kernel/loader.c`)
 reads a static ELF from the disk through diskfs, checks every header
 field, maps the segments with their own permissions into a fresh address
-space, and builds the stack `crt0.c` expects. The child's descriptors 0
+space, and builds the stack `crt0.c` expects in its top two pages: the
+argument and environment strings, then argc, argv and envp, which `crt0`
+passes to `main` and keeps in `environ`. The spawn options carry the
+environment (`env`, NULL for none; `ulib.h` passes the caller's
+`environ`) and the signals the child starts out ignoring (`sigign`,
+which is how the shell's `trap '' SIG` reaches its programs). The
+child's descriptors 0
 to 2 are its parent's 0 to 2, or the ones the spawn options name, plus an
 optional fourth (`SPAWN_FD3`). They are the same open files, with a
 shared offset (`file.c`). It also gets its parent's directory and terminal.
@@ -227,7 +233,8 @@ close-on-exec marks, `shm_task_fork` maps the same segments. The child's
 kernel stack gets a copy of the caller's syscall frame with `rax` 0, and
 its first switch lands in `fork_return` (`isr.asm`), which leaves through
 `isr_return` like an interrupt. There is no copy-on-write. `sys_exec` →
-`loader_exec` builds the new image into a fresh page table first, so a
+`loader_exec` builds the new image, with the environment `exec` was
+given, into a fresh page table first, so a
 failure leaves the caller as it was; then `task_exec` switches CR3, frees
 the old address space, and `files_exec` closes the close-on-exec
 descriptors, and the syscall frame is rewritten to start the new program
@@ -369,8 +376,7 @@ lists the rest.
   from the line register, since there is no AML to read `_PRT`. This is
   right on QEMU but not on every real board.
 - One disk, polled, FAT16. The e1000 is the only network card.
-- `fork` copies eagerly, with the big lock held, and there is no
-  environment for programs (`docs/FORK-AND-JOBS.md`).
+- `fork` copies eagerly, with the big lock held (`docs/FORK-AND-JOBS.md`).
 - One program owns the display at a time. Under pleroma that program is
   pleroma.
 - Everything has been run under QEMU. Real hardware is untested.

@@ -1378,6 +1378,24 @@ def tests(m, t):
     t.check("kill refuses a signal it does not know", "Unknown signal" in out, out)
     out = m.run("kill -l")
     t.check("kill -l lists the signals", " 9 KILL  Killed\n" in out and "15 TERM  Terminated" in out, out)
+    # trap: the shell may signal itself once it catches the signal, and
+    # runs the action before the next prompt.
+    out = m.run("trap 'echo caught $?' USR1; kill -USR1 $$; trap; trap - USR1")
+    t.check("a trapped signal the shell sends itself runs its action",
+            "caught 0" in out and "trap -- 'echo caught $?' USR1" in out, out)
+    out = m.run("trap; kill -USR1 $$")
+    t.check("once reset, the shell will not signal itself", "will not kill itself" in out and "trap --" not in out, out)
+    # trap '' SIG: the programs the shell starts ignore it too.
+    out = m.run("trap '' USR1; sleep 30 &")
+    bg = re.search(r"task (\d+) started", out)
+    t.check("a program starts in the background with USR1 ignored", bg, out)
+    if bg:
+        m.run("kill -USR1 " + bg.group(1))
+        time.sleep(0.3)
+        out = m.run("kill -0 " + bg.group(1))
+        t.check("a program inherits the signals trap ignores", "Task %s is there" % bg.group(1) in out, out)
+        m.run("kill " + bg.group(1))
+    m.run("trap - USR1")
     m.send("run sigtest stubborn\r")
     m.expect(rb"sigtest: stubborn", 5)
     m.send("\x03")
@@ -3377,6 +3395,21 @@ def gnu_text_tests(m, t):
     run("find xd -name '*.txt' | xargs rm")
     t.check("xargs rm", "c.dat" in rr("ls xd") and ".txt" not in rr("ls xd"), rr("ls xd"))
     run("rm -r xd")
+
+    # ---- the environment: export, x=1 prog, env, and a script's ----
+    t.check("a program sees what export gives it", rr("export EV=one; env | grep '^EV='") == "EV=one", rr("env"))
+    t.check("x=1 prog gives it to that program alone",
+            rr("EW=two env | grep '^EW='") == "EW=two" and rr("echo \"[$EW]\"") == "[]", rr("EW=two env"))
+    t.check("a variable not exported stays in the shell", st("EX=no; env | grep -c '^EX='") == ("0", 1), rr("env"))
+    t.check("env -i starts from nothing", rr("env -i A=1 B=2 env") == "A=1\nB=2", rr("env -i A=1 B=2 env"))
+    t.check("env NAME=value takes the place of the same name", rr("env EV=three env | grep '^EV='") == "EV=three", rr("env EV=three env"))
+    out, rc = st("env nosuchprog")
+    t.check("env says a program it cannot find is missing", rc == 127, out)
+    run("echo 'echo in the script: $EV' > ev.sh")
+    t.check("a script's shell gets the environment", rr("./ev.sh") == "in the script: one", rr("./ev.sh"))
+    run("rm ev.sh")
+    run("unset EV EX")
+    t.check("unset takes a variable out of the environment", st("env | grep -c '^EV='") == ("0", 1), rr("env"))
 
     # ---- v0.32.0: du: the directories, the errors, and the cluster rounding the generated cases leave out ----
     def sized(path, n):

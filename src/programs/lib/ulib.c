@@ -222,6 +222,13 @@ int path_inside(const char* dir_path, uint32_t id) {
     return 0;
 }
 
+const char* getenv(const char* name) {
+    size_t n = strlen(name);
+    for (char** e = environ; e && *e; e++)
+        if (!strncmp(*e, name, n) && (*e)[n] == '=') return *e + n + 1;
+    return 0;
+}
+
 int getflags(int* argc, char** argv, const char* known, char* got) {
     int n = 1, only_ops = 0, ng = 0;
     got[0] = 0;

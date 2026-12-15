@@ -589,6 +589,41 @@ static int copy_args(const char* name, uintptr_t uargv, char* strings, const cha
     return n ? 0 : -EINVAL;
 }
 
+// The environment from user memory, as copy_args does argv: up to
+// ENV_MAX strings, ENV_MAX_BYTES in all, into strings, with env
+// NULL-terminated. A NULL uenv is an empty one.
+static int copy_env(uintptr_t uenv, char* strings, const char* env[ENV_MAX + 1]) {
+    uint32_t used = 0;
+    int n = 0;
+    while (uenv) {
+        uintptr_t up;
+        if (copy_from_user(&up, (const void*)(uenv + (uintptr_t)n * sizeof up), sizeof up)) return -EFAULT;
+        if (!up) break;
+        if (n == ENV_MAX) return -E2BIG;
+        int len = strncpy_from_user(strings + used, (const char*)up, ENV_MAX_BYTES - used);
+        if (len == -ENAMETOOLONG) return -E2BIG;
+        if (len < 0) return len;
+        env[n++] = strings + used;
+        used += (uint32_t)len + 1;
+    }
+    env[n] = 0;
+    return 0;
+}
+
+// argv and the environment, copied in for a new program, in one buffer.
+struct prog_args {
+    char strings[SPAWN_ARGS_BYTES];
+    char env_strings[ENV_MAX_BYTES];
+    const char* argv[ARGV_MAX];
+    const char* env[ENV_MAX + 1];
+    int argc;
+};
+
+static int copy_prog_args(struct prog_args* a, const char* name, uintptr_t uargv, uintptr_t uenv) {
+    int r = copy_args(name, uargv, a->strings, a->argv, &a->argc);
+    return r ? r : copy_env(uenv, a->env_strings, a->env);
+}
+
 // A bare name is a program in the root; a path is taken as it is.
 static int program_dir(const char* name) {
     return strchr(name, '/') ? file_cwd() : DISKFS_ROOT;
@@ -637,7 +672,7 @@ static long sys_spawn(uintptr_t uname, uintptr_t uargv, uintptr_t uopts) {
     // its clients). What they print goes to the console, unseen until
     // the display is let go, and to the serial port; they cannot take
     // the display while it is held.
-    spawn_opts_t o = { 0, 0, { -1, -1, -1 }, -1 };
+    spawn_opts_t o = { 0, 0, { -1, -1, -1 }, -1, 0, 0 };
     if (uopts && copy_from_user(&o, (const void*)uopts, sizeof o)) return -EFAULT;
     int job = spawn_job(&o);
     if (job < 0) return job;
@@ -652,24 +687,22 @@ static long sys_spawn(uintptr_t uname, uintptr_t uargv, uintptr_t uopts) {
         std[3] = o.fd3;
     }
 
-    char* strings = kmalloc(SPAWN_ARGS_BYTES);
-    if (!strings) return -ENOMEM;
-    const char* argv[ARGV_MAX];
-    int argc = 0;
-    int r = copy_args(name, uargv, strings, argv, &argc);
+    struct prog_args* a = kmalloc(sizeof *a);
+    if (!a) return -ENOMEM;
+    int r = copy_prog_args(a, name, uargv, (uintptr_t)o.env);
     int at = program_dir(name);
     struct tty* tty = 0;
     int claim = 0;
     if (!r) r = child_terminal(o.flags, job, std[0], &tty, &claim);
     int fg = (o.flags & SPAWN_FOREGROUND) != 0;
-    if (!r) r = loader_spawn(at, name, argc, argv, job, std, fg);
-    kfree(strings);
+    if (!r) r = loader_spawn(at, name, a->argc, a->argv, a->env, job, std, fg, o.sigign);
+    kfree(a);
     if (r > 0 && fg) r = child_foreground(tty, claim, job, r);
     return r;
 }
 
 static long sys_fork_regs(regs_t* regs) {
-    spawn_opts_t o = { (int)SYSCALL_ARG0(regs), (int)SYSCALL_ARG1(regs), { -1, -1, -1 }, -1 };
+    spawn_opts_t o = { (int)SYSCALL_ARG0(regs), (int)SYSCALL_ARG1(regs), { -1, -1, -1 }, -1, 0, 0 };
     if (o.flags & SPAWN_FD3) return -EINVAL;
     if (!current->user) return -EPERM;
     int job = spawn_job(&o);
@@ -689,13 +722,11 @@ static long sys_exec_regs(regs_t* regs) {
     char name[PATH_MAX];
     int n = copy_path(name, SYSCALL_ARG0(regs));
     if (n < 0) return n;
-    char* strings = kmalloc(SPAWN_ARGS_BYTES);
-    if (!strings) return -ENOMEM;
-    const char* argv[ARGV_MAX];
-    int argc = 0;
-    int r = copy_args(name, SYSCALL_ARG1(regs), strings, argv, &argc);
-    if (!r) r = loader_exec(program_dir(name), name, argc, argv, regs);
-    kfree(strings);
+    struct prog_args* a = kmalloc(sizeof *a);
+    if (!a) return -ENOMEM;
+    int r = copy_prog_args(a, name, SYSCALL_ARG1(regs), SYSCALL_ARG2(regs));
+    if (!r) r = loader_exec(program_dir(name), name, a->argc, a->argv, a->env, regs);
+    kfree(a);
     return r;
 }
 

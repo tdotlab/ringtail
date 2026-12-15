@@ -60,6 +60,11 @@ const sh_builtin_t* sh_core_builtins(int* n);
 // sh_job_lead: the job a %spec names (%1, %%, %-, %text), its leader's
 // id with *stopped set; -1 having said why, with who first, if none.
 void sh_jobs_notify(void);
+// Before a prompt: runs what trap set for the signals that came while it
+// waited (then check sh_exit_asked). sh_trapped: whether trap has set
+// anything for sig (so `kill $$` is meant).
+void sh_run_traps(void);
+int sh_trapped(int sig);
 int sh_job_lead(const char* who, const char* spec, int* stopped);
 
 #endif

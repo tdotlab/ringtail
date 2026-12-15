@@ -76,22 +76,68 @@ int shos_getpid(void) { return getpid(); }
 int shos_kill(int id, int sig) { return neg(kill(id, sig)); }
 void shos_exit(int status) { _exit(status); }
 
-// Like execvp, without its habit of handing a file that is not a program
-// to /bin/sh: ENOEXEC comes back, and the core runs it.
-static int exec_path(const char* name, char* const* argv) {
+// ---- Signals ----
+
+// As in shos.c: ign is what a child ignores (what was ignored at the
+// start, and trap ''); saved, the signals whose handling before the
+// first shos_trap is in before[]. SIGPIPE does not count as ignored at
+// the start: sh_host ignores it for itself, as a front end would.
+static unsigned start, ign, saved;
+static struct sigaction before[32];
+
+unsigned shos_ignored(void) {
+    struct sigaction a;
+    for (int s = 1; s < 32; s++)
+        if (s != SIGPIPE && sigaction(s, 0, &a) == 0 && a.sa_handler == SIG_IGN) start |= 1u << s;
+    ign = start;
+    return start;
+}
+
+static void on_trap(int sig) {
+    sh_trap_pending[sig] = 1;
+    sh_trap_any = 1;
+}
+
+int shos_trap(int sig, int how) {
+    if (sig < 1 || sig > 31 || sig == SIGKILL || sig == SIGSTOP) return -EINVAL;
+    unsigned bit = 1u << sig;
+    if (!(saved & bit) && sigaction(sig, 0, &before[sig]) == 0) saved |= bit;
+    if (how == SHT_DEFAULT) {
+        if (saved & bit) sigaction(sig, &before[sig], 0);
+        ign = (ign & ~bit) | (start & bit);
+        return 0;
+    }
+    ign = how == SHT_IGNORE ? ign | bit : ign & ~bit;
+    struct sigaction a;
+    memset(&a, 0, sizeof a);  // no SA_RESTART: a wait is cut short, as on Ringtail
+    a.sa_handler = how == SHT_IGNORE ? SIG_IGN : on_trap;
+    return sigaction(sig, &a, 0) < 0 ? -EINVAL : 0;
+}
+
+// What a child starts with: ign ignored, the rest as the system sets them.
+static void child_signals(void) {
+    for (int s = 1; s < 32; s++)
+        if (s != SIGKILL && s != SIGSTOP) signal(s, ign >> s & 1 ? SIG_IGN : SIG_DFL);
+}
+
+// Like execvpe, without its habit of handing a file that is not a program
+// to /bin/sh: ENOEXEC comes back, and the core runs it. The PATH looked
+// in is env's.
+static int exec_path(const char* name, char* const* argv, char* const* env) {
     if (strchr(name, '/')) {
-        execv(name, argv);
+        execve(name, argv, env);
         return errno;
     }
-    const char* path = getenv("PATH");
-    if (!path) path = "/usr/bin:/bin";
+    const char* path = "/usr/bin:/bin";
+    for (char* const* e = env; *e; e++)
+        if (!strncmp(*e, "PATH=", 5)) path = *e + 5;
     int err = ENOENT;
     char full[4096];
     while (*path) {
         const char* c = strchr(path, ':');
         size_t n = c ? (size_t)(c - path) : strlen(path);
         snprintf(full, sizeof full, "%.*s%s%s", (int)n, path, n ? "/" : "", name);
-        execv(full, argv);
+        execve(full, argv, env);
         if (errno != ENOENT && errno != ENOTDIR) err = errno;
         if (errno == ENOEXEC) return err;
         path += n + (c != 0);
@@ -99,7 +145,7 @@ static int exec_path(const char* name, char* const* argv) {
     return err;
 }
 
-int shos_spawn(const char* path, char* const* argv, const int fds[3], int fd3, int how, int lead) {
+int shos_spawn(const char* path, char* const* argv, char* const* env, const int fds[3], int fd3, int how, int lead) {
     (void)how;
     (void)lead;  // no job control on the host
     int rep[2];
@@ -123,15 +169,13 @@ int shos_spawn(const char* path, char* const* argv, const int fds[3], int fd3, i
         int keep = rep[1];
         for (int fd = 4; fd < 1024; fd++)
             if (fd != keep) close(fd);
-        signal(SIGPIPE, SIG_DFL);
-        signal(SIGINT, SIG_DFL);
-        signal(SIGQUIT, SIG_DFL);
+        child_signals();
         int e;
         if (path == SHOS_SELF) {
-            execv("/proc/self/exe", argv);
+            execve("/proc/self/exe", argv, env);
             e = errno;
         } else {
-            e = exec_path(path, argv);
+            e = exec_path(path, argv, env);
         }
         (void)!write(keep, &e, sizeof e);
         _exit(127);
@@ -160,29 +204,29 @@ int shos_fork(const int fds[3], int how, int lead) {
         else close(i);
     }
     for (int fd = 3; fd < 1024; fd++) close(fd);
-    signal(SIGPIPE, SIG_DFL);
-    signal(SIGINT, SIG_DFL);
-    signal(SIGQUIT, SIG_DFL);
+    child_signals();
+    saved = 0;
     return 0;
 }
 
-int shos_exec(const char* path, char* const* argv) {
-    static const int sigs[] = { SIGPIPE, SIGINT, SIGQUIT };
-    struct sigaction old[3], dfl;
-    memset(&dfl, 0, sizeof dfl);
-    dfl.sa_handler = SIG_DFL;
-    for (int i = 0; i < 3; i++) sigaction(sigs[i], &dfl, &old[i]);
+int shos_exec(const char* path, char* const* argv, char* const* env) {
+    struct sigaction old[32];
+    for (int s = 1; s < 32; s++) sigaction(s, 0, &old[s]);
+    child_signals();
     for (int fd = SHOS_SAVE_FIRST; fd < SHOS_SAVE_END; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
     int e;
     if (path == SHOS_SELF) {
-        execv("/proc/self/exe", argv);
+        execve("/proc/self/exe", argv, env);
         e = errno;
     } else {
-        e = exec_path(path, argv);
+        e = exec_path(path, argv, env);
     }
-    for (int i = 0; i < 3; i++) sigaction(sigs[i], &old[i], 0);
+    for (int s = 1; s < 32; s++)
+        if (s != SIGKILL && s != SIGSTOP) sigaction(s, &old[s], 0);
     return -e;
 }
+
+char* const* shos_environ(void) { return environ; }
 
 int shos_wait(int id, int* sig) {
     int st;

@@ -199,7 +199,7 @@ enum { CTL_NONE, CTL_BREAK, CTL_CONTINUE, CTL_RETURN, CTL_EXIT, CTL_ABORT, CTL_I
 
 typedef struct var {
     struct var* next;
-    char* name, *val;
+    char* name, *val;  // val 0: exported (export x) but not set yet
     int exported;
 } var_t;
 
@@ -214,6 +214,7 @@ typedef struct func {
 typedef struct save {
     struct save* next;
     char* name, *val;  // val 0: it was unset
+    int exported;
 } save_t;
 
 static struct {
@@ -262,7 +263,10 @@ static const char* vget(const char* name) {
     return v ? v->val : 0;
 }
 
+static int gopt_pos;  // getopts: where it is in a bundle like -ab (0: at the start)
+
 static void vsetn(const char* name, int n, const char* val) {
+    if (n == 6 && !memcmp(name, "OPTIND", 6)) gopt_pos = 0;
     var_t* v = vfind(name, n);
     char* copy = xstrdup(val);
     if (v) {
@@ -283,6 +287,7 @@ static void vset(const char* name, const char* val) { vsetn(name, (int)strlen(na
 
 static void vunset(const char* name) {
     int n = (int)strlen(name);
+    if (!strcmp(name, "OPTIND")) gopt_pos = 0;
     for (var_t** p = &vars[vhash(name, n)]; *p; p = &(*p)->next) {
         if (strcmp((*p)->name, name) == 0) {
             var_t* v = *p;
@@ -337,7 +342,8 @@ static void save_var(save_t** list, const char* name, int n) {
     save_t* s = xmalloc(sizeof *s);
     s->name = xstrndup(name, (size_t)n);
     var_t* v = vfind(name, n);
-    s->val = v ? xstrdup(v->val) : 0;
+    s->val = v && v->val ? xstrdup(v->val) : 0;
+    s->exported = v && v->exported;
     s->next = *list;
     *list = s;
 }
@@ -347,8 +353,12 @@ static void restore_vars(save_t* list) {
     while (list) {
         save_t* s = list;
         list = s->next;
-        if (s->val) vset(s->name, s->val);
-        else vunset(s->name);
+        if (s->val) {
+            vset(s->name, s->val);
+            vfind(s->name, (int)strlen(s->name))->exported = s->exported;
+        } else {
+            vunset(s->name);
+        }
         free(s->name);
         free(s->val);
         free(s);
@@ -2047,8 +2057,8 @@ static int64_t ar_number(ar_t* a, const char* s, int* used) {
 // A variable's value as a number (its value may itself be an expression).
 static int64_t ar_var(ar_t* a, const char* name, int n) {
     var_t* v = vfind(name, n);
-    if (!v || !*v->val) {
-        if (!v && S.opt_u && !a->noeval) {
+    if (!v || !v->val || !*v->val) {
+        if ((!v || !v->val) && S.opt_u && !a->noeval) {
             unset_error(name, n);
             a->err = 1;
         }
@@ -2322,6 +2332,110 @@ static int in_stage;  // a builtin is writing into a pipeline in place of a prog
 static int stop(void) {
     if (sh_interrupted && !S.ctl) S.ctl = CTL_INTR;
     return S.ctl;
+}
+
+// ---- Traps ----
+
+// What trap set for each signal (0 is EXIT): 0 for the default, "" to
+// ignore it, or the commands to run when it comes. shos's handler only
+// marks a caught signal pending; its commands run between commands (at
+// the end of run, and when wait is cut short), never inside one.
+#define NTRAP 32
+volatile char sh_trap_pending[NTRAP];
+volatile int sh_trap_any;
+static char* traps[NTRAP];
+static unsigned start_ignored;  // signals ignored when the shell started
+static int in_trap;             // running a trap's commands: no other starts
+static int trap_last;           // $? before them, for a plain exit in them
+
+static const char* const trap_names[NTRAP] = {
+    "EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1",
+    "SEGV", "USR2", "PIPE", "ALRM", "TERM", [17] = "CHLD", "CONT", "STOP", "TSTP",
+    "TTIN", "TTOU", [28] = "WINCH",
+};
+
+// A condition as trap takes it: a number, or a name in either case, with
+// or without SIG. Its number, or -1.
+static int trap_cond(const char* s) {
+    if (is_digit((unsigned char)*s)) {
+        int v = 0;
+        for (; is_digit((unsigned char)*s) && v < NTRAP; s++) v = v * 10 + *s - '0';
+        return !*s && v < NTRAP && trap_names[v] ? v : -1;
+    }
+    if (fold_c(s[0]) == 's' && fold_c(s[1]) == 'i' && fold_c(s[2]) == 'g') s += 3;
+    for (int k = 0; k < NTRAP; k++) {
+        const char* n = trap_names[k];
+        if (!n) continue;
+        int i = 0;
+        while (n[i] && fold_c(s[i]) == fold_c(n[i])) i++;
+        if (!n[i] && !s[i]) return k;
+    }
+    return -1;
+}
+
+// The first signal waiting for its commands, or 0.
+static int trap_sig(void) {
+    for (int k = 1; k < NTRAP; k++)
+        if (sh_trap_pending[k]) return k;
+    return 0;
+}
+
+// Runs a trap's commands. $? is put back afterwards, unless they exit.
+static void run_action(const char* action) {
+    char* t = xstrdup(action);  // they may set the trap again as they run
+    int last = S.last, was = trap_last;
+    trap_last = last;
+    in_trap++;
+    run_text(t, (int)strlen(t), 1, 0, 0);
+    in_trap--;
+    trap_last = was;
+    free(t);
+    if (S.ctl != CTL_EXIT) S.last = last;
+}
+
+// Runs the commands of the signals that came, if nothing is under way
+// (a trap's own commands, or a break, return or exit going on).
+static void run_traps(void) {
+    if (in_trap) return;
+    while (sh_trap_any && !S.ctl) {
+        sh_trap_any = 0;
+        for (int k = 1; k < NTRAP && !S.ctl; k++) {
+            if (!sh_trap_pending[k]) continue;
+            sh_trap_pending[k] = 0;
+            if (traps[k] && *traps[k]) run_action(traps[k]);
+        }
+    }
+    if (trap_sig()) sh_trap_any = 1;  // left for later by a break or an exit
+}
+
+// The EXIT trap, as the shell ends with status st: the status it ends
+// with after it (its own exit's, if it runs one). It runs once.
+static int exit_trap(int st) {
+    char* t = traps[0];
+    if (!t) return st;
+    traps[0] = 0;
+    int ctl = S.ctl;
+    S.ctl = CTL_NONE;
+    S.last = st;
+    if (*t) run_action(t);
+    if (S.ctl == CTL_EXIT) st = S.exit_status;
+    S.ctl = ctl;
+    free(t);
+    return st;
+}
+
+// A copy of the shell (a subshell) keeps what was ignored and forgets
+// the rest, as shos_fork does for the signals themselves.
+static void traps_forget(void) {
+    for (int k = 0; k < NTRAP; k++) {
+        if (traps[k] && *traps[k]) {
+            free(traps[k]);
+            traps[k] = 0;
+        }
+        sh_trap_pending[k] = 0;
+    }
+    sh_trap_any = 0;
+    in_trap = 0;
 }
 
 static void write_all(int fd, const char* s, int n) {
@@ -2611,11 +2725,18 @@ fail:
 // ---- Programs and shells of their own ----
 
 // Waits for a task: its status, 128 + the signal if one ended it.
-// stoppable: a Ctrl+C at the prompt stops the waiting (wait).
+// stoppable: a Ctrl+C at the prompt, or a signal trap catches, stops the
+// waiting (wait), with 128 + that signal.
+static int wait_cut;  // wait_task stopped waiting: the task goes on
 static int wait_task(int id, int report, int stoppable) {
     int sig = 0, st;
-    while ((st = shos_wait(id, &sig)) == -E_INTR)
+    wait_cut = 0;
+    while ((st = shos_wait(id, &sig)) == -E_INTR) {
+        wait_cut = stoppable;
         if (stoppable && sh_interrupted) return 128 + SIG_INT;
+        if (stoppable && sh_trap_any && !in_trap) return 128 + trap_sig();
+        wait_cut = 0;
+    }
     if (st < 0) return 127;
     if (!sig) return st;
     if (report && S.interactive && !S.sig_reported) {
@@ -2841,13 +2962,76 @@ static int prog_failed(const char* name, int err, int fd2, int explicit_run) {
     return st;
 }
 
-// Starts a program: its task id, or -1 having said why (*st: the status).
-static int spawn_prog(char** argv, const int fds[3], int fd3, int how, int lead, int* st, int explicit_run) {
-    int id = shos_spawn(argv[0], argv, fds, fd3, how, lead);
+// Whether entries a and b ("NAME=value", or a bare NAME) name the same.
+static int same_name(const char* a, const char* b) {
+    while (*a && *a != '=' && *a == *b) a++, b++;
+    return (!*a || *a == '=') && (!*b || *b == '=');
+}
+
+// The environment a program starts with: the exported variables, and
+// extra ("NAME=value", from x=1 prog) in place of any of the same name,
+// the last of a name winning. In the arena, ending with 0.
+static char** prog_env(char** extra, int n) {
+    int count = n;
+    for (int h = 0; h < NBUCKETS; h++)
+        for (var_t* v = vars[h]; v; v = v->next) count += v->exported;
+    char** env = aalloc((size_t)(count + 1) * sizeof *env);
+    int k = 0;
+    for (int h = 0; h < NBUCKETS; h++) {
+        for (var_t* v = vars[h]; v; v = v->next) {
+            if (!v->exported || !v->val) continue;
+            int i = 0;
+            while (i < n && !same_name(extra[i], v->name)) i++;
+            if (i < n) continue;
+            size_t a = strlen(v->name), b = strlen(v->val);
+            char* e = aalloc(a + b + 2);
+            memcpy(e, v->name, a);
+            e[a] = '=';
+            memcpy(e + a + 1, v->val, b);
+            env[k++] = e;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int j = i + 1;
+        while (j < n && !same_name(extra[i], extra[j])) j++;
+        if (j == n) env[k++] = extra[i];
+    }
+    return env;
+}
+
+// The assignments before the builtin running now (x=1 exec prog): set
+// already, so what they set is in the variables.
+static word_t* builtin_assigns;
+
+// The environment for a program a builtin starts: the exported
+// variables and that builtin's assignments.
+static char** builtin_env(void) {
+    argv_t ex = { 0, 0, 0 };
+    for (word_t* w = builtin_assigns; w; w = w->next) {
+        int eq = 0;
+        while (w->p[eq] != '=') eq++;
+        var_t* v = vfind(w->p, eq);
+        if (!v || !v->val) continue;
+        size_t b = strlen(v->val);
+        char* e = aalloc((size_t)eq + b + 2);
+        memcpy(e, w->p, (size_t)eq);
+        e[eq] = '=';
+        memcpy(e + eq + 1, v->val, b);
+        av_add(&ex, e);
+    }
+    char** env = prog_env(ex.v, ex.n);
+    free(ex.v);
+    return env;
+}
+
+// Starts a program with environment env: its task id, or -1 having said
+// why (*st: the status).
+static int spawn_prog(char** argv, char** env, const int fds[3], int fd3, int how, int lead, int* st, int explicit_run) {
+    int id = shos_spawn(argv[0], argv, env, fds, fd3, how, lead);
     if (id == -E_NOEXEC) {
         argv_t a = { 0, 0, 0 };
         script_argv(&a, argv);
-        id = shos_spawn(SHOS_SELF, a.v, fds, fd3, how, lead);
+        id = shos_spawn(SHOS_SELF, a.v, env, fds, fd3, how, lead);
         free(a.v);
     }
     if (id >= 0) return id;
@@ -2874,6 +3058,7 @@ static int fork_shell(const int fds[3], int how, int lead) {
     S.did_subst = 0;
     in_stage = 0;
     while (njobs) job_del(njobs - 1);
+    traps_forget();
     return 0;
 }
 
@@ -2919,7 +3104,7 @@ static int spawn_apart(node_t* x, const int fds_in[3], int how, int lead, int* s
             *st = 1;
             if (prog_fds(x->redirs, fds, &fd3, opened, &nopen) == 0) {
                 if (S.opt_x) trace(av.v, av.n);
-                id = spawn_prog(av.v + skip, fds, fd3, how, lead, st, skip);
+                id = spawn_prog(av.v + skip, prog_env(0, 0), fds, fd3, how, lead, st, skip);
                 close_all(opened, nopen);
             }
         } else if (skip && !S.ctl && av.n == 1) {
@@ -2932,15 +3117,29 @@ static int spawn_apart(node_t* x, const int fds_in[3], int how, int lead, int* s
     return fork_node(x, fds_in, how, lead);
 }
 
+// A program, with its own assignments (x=1 prog) in its environment
+// rather than the shell's variables.
 static int run_prog(node_t* x, argv_t* av) {
-    for (word_t* w = x->assigns; w; w = w->next) {  // there is no environment: only what they do
-        expand_str(w->p, w->n, C_UNQ, 0);
-        if (S.ctl) return 1;
+    argv_t ex = { 0, 0, 0 };
+    for (word_t* w = x->assigns; w; w = w->next) {
+        int eq = 0, len;
+        while (w->p[eq] != '=') eq++;
+        char* v = expand_str(w->p + eq + 1, w->n - eq - 1, C_UNQ, &len);
+        if (S.ctl) {
+            free(ex.v);
+            return 1;
+        }
+        char* e = aalloc((size_t)eq + (size_t)len + 2);
+        memcpy(e, w->p, (size_t)eq + 1);
+        memcpy(e + eq + 1, v, (size_t)len);
+        av_add(&ex, e);
     }
+    char** env = prog_env(ex.v, ex.n);
+    free(ex.v);
     int fds[3] = { 0, 1, 2 }, fd3 = -1, opened[MAX_OPEN], nopen = 0, st;
     if (prog_fds(x->redirs, fds, &fd3, opened, &nopen) < 0) return 1;
     int how = S.interactive ? SHJ_NEW_FG : SHJ_SAME;
-    int id = spawn_prog(av->v, fds, fd3, how, 0, &st, 0);
+    int id = spawn_prog(av->v, env, fds, fd3, how, 0, &st, 0);
     close_all(opened, nopen);
     if (id < 0) return st;
     if (how == SHJ_NEW_FG && !fg_wait(id, id, x, 0, &st)) return st;
@@ -2953,7 +3152,7 @@ static int run_prog(node_t* x, argv_t* av) {
 static int run_argv(char** argv) {
     int fds[3] = { 0, 1, 2 }, st;
     int how = S.interactive ? SHJ_NEW_FG : SHJ_SAME;
-    int id = spawn_prog(argv, fds, -1, how, 0, &st, 1);
+    int id = spawn_prog(argv, builtin_env(), fds, -1, how, 0, &st, 1);
     if (id < 0) return st;
     if (how == SHJ_NEW_FG && !fg_wait(id, id, 0, argv, &st)) return st;
     st = wait_task(id, 1, 0);
@@ -3027,7 +3226,7 @@ static void run_capture(const char* text, int n, str_t* out) {
                 } else {
                     int fds[3] = { 0, p[1], 2 };
                     if (S.opt_x) trace(av.v, av.n);
-                    id = spawn_prog(av.v, fds, -1, SHJ_SAME, 0, &st, 0);
+                    id = spawn_prog(av.v, prog_env(0, 0), fds, -1, SHJ_SAME, 0, &st, 0);
                 }
             }
             free(av.v);
@@ -3100,8 +3299,11 @@ static int run_builtin(const sh_builtin_t* b, node_t* x, argv_t* av) {
         st = 0;
     } else {
         int wf = S.wfail;
+        word_t* ba = builtin_assigns;
         S.wfail = 0;
+        builtin_assigns = x->assigns;
         st = b->fn(av->n, av->v);
+        builtin_assigns = ba;
         if (S.wfail && !st) st = 1;
         S.wfail = wf;
         restore_redirs(&sv);
@@ -3124,11 +3326,14 @@ static int call_func(func_t* f, node_t* x, argv_t* av) {
         return 2;
     }
     save_t* frame = 0;
-    for (word_t* w = x->assigns; w; w = w->next) {
+    for (word_t* w = x->assigns; w; w = w->next) {  // (exported while it runs)
         if (assign_word(w, &frame, 0) < 0) {
             restore_vars(frame);
             return 1;
         }
+        int eq = 0;
+        while (w->p[eq] != '=') eq++;
+        vfind(w->p, eq)->exported = 1;
     }
     rsaves_t sv;
     sv.n = 0;
@@ -3498,6 +3703,7 @@ static int run(node_t* x) {
         st = run_node(x);
     }
     S.last = st;
+    if (sh_trap_any) run_traps();
     return st;
 }
 
@@ -3850,7 +4056,7 @@ static int b_test(int argc, char** argv) {
 }
 
 static int b_exit(int argc, char** argv) {
-    int st = S.last;
+    int st = in_trap ? trap_last : S.last;
     if (argc > 1) {
         int64_t v;
         if (parse_int(argv[1], &v)) {
@@ -3954,7 +4160,7 @@ static void list_vars(const char* prefix, int exported_only) {
     int n = 0, cap = 0;
     for (int h = 0; h < NBUCKETS; h++) {
         for (var_t* x = vars[h]; x; x = x->next) {
-            if (exported_only && !x->exported) continue;
+            if (exported_only ? !x->exported : !x->val) continue;
             if (n == cap) v = xrealloc(v, (size_t)(cap = cap * 2 + 16) * sizeof *v);
             v[n++] = x;
         }
@@ -3972,8 +4178,10 @@ static void list_vars(const char* prefix, int exported_only) {
     for (int i = 0; i < n; i++) {
         sputs(&o, prefix);
         sputs(&o, v[i]->name);
-        sputc(&o, '=');
-        put_quoted(&o, v[i]->val);
+        if (v[i]->val) {
+            sputc(&o, '=');
+            put_quoted(&o, v[i]->val);
+        }
         sputc(&o, '\n');
     }
     if (o.n) bout(1, o.s, o.n);
@@ -4263,7 +4471,15 @@ static int b_export(int argc, char** argv) {
         }
         if (s[eq]) vsetn(s, eq, s + eq + 1);
         var_t* v = vfind(s, eq);
-        if (v) v->exported = 1;
+        if (!v) {  // not set yet: exported once it is
+            v = xmalloc(sizeof *v);
+            v->name = xstrndup(s, (size_t)eq);
+            v->val = 0;
+            unsigned h = vhash(s, eq);
+            v->next = vars[h];
+            vars[h] = v;
+        }
+        v->exported = 1;
     }
     return st;
 }
@@ -4273,12 +4489,149 @@ static void bg_forget(int k) {
     S.nbg--;
 }
 
+static void trap_line(str_t* o, int k) {
+    sputs(o, "trap -- ");
+    if (traps[k]) put_quoted(o, traps[k]);
+    else sputc(o, '-');
+    sputc(o, ' ');
+    sputs(o, trap_names[k]);
+    sputc(o, '\n');
+}
+
+// trap [-p] [action] condition...: action "" ignores them, - (or a first
+// operand that is a number) puts the default back, anything else runs
+// when the signal comes or (EXIT, 0) the shell ends. Alone, it lists
+// what is set; -p lists the conditions named, or all of them.
+static int b_trap(int argc, char** argv) {
+    int a = 1, list = 0, st = 0;
+    if (a < argc && !strcmp(argv[a], "-p")) {
+        list = 1;
+        a++;
+    }
+    if (a < argc && !strcmp(argv[a], "--")) a++;
+    if (list || a == argc) {
+        str_t o = { 0, 0, 0 };
+        sput(&o, "", 0);
+        if (a == argc) {
+            for (int k = 0; k < NTRAP; k++)
+                if (trap_names[k] && (traps[k] || list)) trap_line(&o, k);
+        }
+        for (; a < argc; a++) {
+            int k = trap_cond(argv[a]);
+            if (k < 0) {
+                say("trap: %s: no such signal", argv[a]);
+                st = 1;
+            } else {
+                trap_line(&o, k);
+            }
+        }
+        bout(1, o.s, o.n);
+        free(o.s);
+        return st;
+    }
+    const char* action = argv[a];
+    int number = *action != 0;
+    for (const char* c = action; *c; c++)
+        if (!is_digit((unsigned char)*c)) number = 0;
+    int reset = number || !strcmp(action, "-");
+    if (!number) a++;
+    if (a == argc) {
+        say("trap: usage: trap [-p] [action] condition...");
+        return 2;
+    }
+    for (; a < argc; a++) {
+        int k = trap_cond(argv[a]);
+        if (k < 0) {
+            say("trap: %s: no such signal", argv[a]);
+            st = 1;
+            continue;
+        }
+        int was_ignored = (start_ignored >> k & 1) != 0;
+        if (k && was_ignored && !S.interactive) continue;  // POSIX: it stays ignored
+        if (k && shos_trap(k, reset ? SHT_DEFAULT : *action ? SHT_CATCH : SHT_IGNORE) < 0) continue;  // KILL, STOP
+        free(traps[k]);
+        traps[k] = !reset ? xstrdup(action) : was_ignored ? xstrdup("") : 0;
+    }
+    return st;
+}
+
+// getopts optstring name [arg...]: the next option of the arguments, or
+// of $1..., from where OPTIND says. Status 1 once they run out. Where in
+// a bundle like -ab it is stays in gopt_pos; any assignment to OPTIND
+// starts it over.
+static void set_optind(int64_t ind) {
+    char b[24];
+    snprintf(b, sizeof b, "%lld", (long long)ind);
+    vset("OPTIND", b);
+}
+
+static int b_getopts(int argc, char** argv) {
+    if (argc < 3) {
+        say("getopts: usage: getopts optstring name [arg ...]");
+        return 2;
+    }
+    const char* opts = argv[1];
+    const char* name = argv[2];
+    if (!is_name(name, (int)strlen(name))) {
+        say("getopts: %s: not a variable name", name);
+        return 2;
+    }
+    char** args = argc > 3 ? argv + 3 : S.pv;
+    int nargs = argc > 3 ? argc - 3 : S.pc;
+    int silent = *opts == ':';
+    int64_t ind = 1;
+    const char* v = vget("OPTIND");
+    if (!v || parse_int(v, &ind) || ind < 1) ind = 1;
+    int pos = gopt_pos;
+    const char* a = ind <= nargs ? args[ind - 1] : 0;
+    if (a && pos && pos >= (int)strlen(a)) pos = 0;
+    if (!a || (!pos && (a[0] != '-' || !a[1] || !strcmp(a, "--")))) {
+        if (a && !strcmp(a, "--")) ind++;
+        vset(name, "?");
+        vunset("OPTARG");
+        set_optind(ind);
+        gopt_pos = 0;
+        return 1;
+    }
+    if (!pos) pos = 1;
+    char c[2] = { a[pos++], 0 };
+    int done = !a[pos];
+    const char* o = c[0] == ':' ? 0 : strchr(opts, c[0]);
+    if (!o) {
+        if (!silent) say("getopts: illegal option -- %s", c);
+        vset(name, "?");
+        if (silent) vset("OPTARG", c); else vunset("OPTARG");
+    } else if (o[1] != ':') {
+        vset(name, c);
+        vunset("OPTARG");
+    } else if (!done || ind < nargs) {
+        vset(name, c);
+        vset("OPTARG", !done ? a + pos : args[ind++]);
+        done = 1;
+    } else if (silent) {
+        vset(name, ":");
+        vset("OPTARG", c);
+    } else {
+        say("getopts: option requires an argument -- %s", c);
+        vset(name, "?");
+        vunset("OPTARG");
+    }
+    if (done) {
+        ind++;
+        pos = 0;
+    }
+    set_optind(ind);
+    gopt_pos = pos;
+    return 0;
+}
+
 static int b_wait(int argc, char** argv) {
     if (argc == 1) {
         while (S.nbg && !stop()) {
             int id = S.bgids[0];
+            int st = wait_task(id, 0, 1);
+            if (wait_cut) return st;
             bg_forget(0);
-            wait_task(id, 0, 1);
             int k = job_of(id);
             if (k >= 0 && !stop()) job_del(k);
         }
@@ -4305,8 +4658,9 @@ static int b_wait(int argc, char** argv) {
             st = 127;
             continue;
         }
-        bg_forget(k);
         st = wait_task((int)id, 0, 1);
+        if (wait_cut) return st;
+        bg_forget(k);
         if ((k = job_of((int)id)) >= 0 && !stop()) job_del(k);
     }
     return st;
@@ -4422,11 +4776,12 @@ static int b_cd(int argc, char** argv) {
 static int b_exec(int argc, char** argv) {
     if (argc < 2) return 0;  // (the redirections stay: run_builtin)
     char** av = argv + 1;
-    int e = shos_exec(av[0], av);
+    char** env = builtin_env();
+    int e = shos_exec(av[0], av, env);
     if (e == -E_NOEXEC) {
         argv_t a = { 0, 0, 0 };
         script_argv(&a, av);
-        e = shos_exec(SHOS_SELF, a.v);
+        e = shos_exec(SHOS_SELF, a.v, env);
         free(a.v);
     }
     int st = prog_failed(av[0], e, -1, 1);
@@ -4457,9 +4812,10 @@ static const sh_builtin_t core[] = {
     { "eval", SHB_SPECIAL, b_eval, "[text]", "run the words as commands" },
     { "exec", SHB_SPECIAL, b_exec, "[prog [args]]", "run a program and end; alone, keep its redirections" },
     { "exit", SHB_SPECIAL, b_exit, "[status]", "end this shell" },
-    { "export", SHB_SPECIAL, b_export, "[name[=value]]", "mark variables (there is no environment)" },
+    { "export", SHB_SPECIAL, b_export, "[name[=value]]", "pass variables on to the programs it starts" },
     { "false", SHB_PURE, b_false, "", "fail" },
     { "fg", 0, b_fg, "[%job]", "bring a job to the foreground, going on if it was stopped" },
+    { "getopts", 0, b_getopts, "<optstring> <name> [args]", "take the next option from the arguments" },
     { "jobs", 0, b_jobs, "[-l]", "list the jobs stopped or started with & (-l: with their ids)" },
     { "local", SHB_SPECIAL, b_local, "name[=value]", "a variable of the function's own" },
     { "printf", SHB_PURE, b_printf, "<format> [args]", "write formatted text" },
@@ -4470,6 +4826,7 @@ static const sh_builtin_t core[] = {
     { "set", SHB_SPECIAL, b_set, "[-euxf] [-o opt] [-- args]", "set options or the arguments; alone, list variables" },
     { "shift", SHB_SPECIAL, b_shift, "[n]", "drop the first arguments" },
     { "test", SHB_PURE, b_test, "<test>", "check files, text and numbers" },
+    { "trap", SHB_SPECIAL, b_trap, "[-p] [action] signals", "run commands when a signal comes, or EXIT" },
     { "true", SHB_PURE, b_true, "", "succeed" },
     { "unset", SHB_SPECIAL, b_unset, "[-f] names", "forget variables (-f: functions)" },
     { "wait", 0, b_wait, "[ids|%job]", "wait for commands started with &" },
@@ -4500,13 +4857,24 @@ static int finish(void) {
     if (S.ctl == CTL_EXIT) st = S.exit_status;
     else if (S.ctl == CTL_ABORT) st = S.abort_status;
     else if (S.ctl == CTL_RETURN) st = S.retval;
-    return st & 255;
+    return exit_trap(st & 255) & 255;
 }
 
 int sh_main(const sh_front_t* front, int argc, char** argv) {
     S.front = front;
     S.pid = shos_getpid();
+    start_ignored = shos_ignored();
+    for (int k = 1; k < NTRAP; k++)
+        if (start_ignored >> k & 1 && trap_names[k]) traps[k] = xstrdup("");
     S.arg0 = xstrdup(argc > 0 && argv[0] ? argv[0] : "sh");
+    for (char* const* e = shos_environ(); e && *e; e++) {  // its variables, exported
+        int eq = 0;
+        while ((*e)[eq] && (*e)[eq] != '=') eq++;
+        if (!(*e)[eq] || !is_name(*e, eq)) continue;
+        vsetn(*e, eq, *e + eq + 1);
+        vfind(*e, eq)->exported = 1;
+    }
+    vset("OPTIND", "1");
     set_params(0, 0);
     int a = 1, cmd = 0, from_stdin = 0, interactive = 0;
     for (; a < argc; a++) {
@@ -4627,6 +4995,15 @@ int sh_feed(const char* text) {
 
 int sh_exit_asked(int* status) {
     if (!S.exit_asked) return 0;
+    S.exit_status = exit_trap(S.exit_status & 255);
     *status = S.exit_status & 255;
     return 1;
 }
+
+void sh_run_traps(void) {
+    run_traps();
+    if (S.ctl != CTL_EXIT) S.ctl = CTL_NONE;
+    else S.exit_asked = 1;
+}
+
+int sh_trapped(int sig) { return sig > 0 && sig < NTRAP && traps[sig]; }

@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     int fds[2];
     check(sys_pipe(fds) == 0, "a pipe for the leader to report on");
     const char* argv2[] = { "killjob", "leader", 0 };
-    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, fds[1], -1 }, -1 };
+    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, fds[1], -1 }, -1, 0, 0 };
     int job = sys_spawn_opts("killjob", argv2, &o);
     sys_close(fds[1]);
     check(job > 0, "the leader starts as a job of its own");

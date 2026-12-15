@@ -84,7 +84,7 @@
 #define SYS_PTY_OPEN    73  // (int fds[2], const tty_size_t*) -> 0; a pty: fds[0] its master, fds[1] the terminal
 #define SYS_WAITPID     74  // (task id or -job, int* status, WAIT_*) -> WAITED_*, or 0 (WAIT_NOHANG, nothing yet); see below
 #define SYS_FORK        75  // (SPAWN_* flags, job)     -> the child's id; 0 in the child; see below
-#define SYS_EXEC        76  // (path, argv)                -> does not return; on an error, the error
+#define SYS_EXEC        76  // (path, argv, envp)          -> does not return; on an error, the error
 #define SYS_FDFLAGS     77  // (fd, FD_* flags, or -1 to only ask) -> the flags before
 #define NUM_SYSCALLS    78
 
@@ -201,11 +201,24 @@ typedef struct { sighandler_t handler; unsigned mask; unsigned flags; void (*res
 // SPAWN_FD3 also gives the child a copy of the caller's fd3 as its
 // descriptor 3 (the shell hands a child shell its variables that way);
 // without it the child has nothing open past 2.
+// env is the child's environment: NAME=value strings, ending with a
+// NULL; a NULL env gives it none (ulib's wrappers pass environ in its
+// place). Up to ENV_MAX strings, ENV_MAX_BYTES in all.
+// sigign holds the signals the child starts out ignoring, bit 1 << sig
+// (SIGKILL and SIGSTOP cannot be); the rest start at SIG_DFL.
 #define SPAWN_NEW_JOB    1
 #define SPAWN_JOIN       2
 #define SPAWN_FOREGROUND 4
 #define SPAWN_FD3        8
-typedef struct { int flags, job; int fd[3]; int fd3; } spawn_opts_t;
+typedef struct {
+    int flags, job;
+    int fd[3];
+    int fd3;
+    const char* const* env;
+    unsigned sigign;
+} spawn_opts_t;
+#define ENV_MAX       64
+#define ENV_MAX_BYTES 3072
 #define SPAWN_FDS 4  // descriptors a child can be handed: 0-2 and 3
 
 // SYS_FORK makes a copy of the caller: its own copy of the memory, and
@@ -217,7 +230,8 @@ typedef struct { int flags, job; int fd[3]; int fd3; } spawn_opts_t;
 // the caller's.
 
 // SYS_EXEC replaces the caller's program with another, found as
-// SYS_SPAWN finds it and given argv the same way. The task stays: its
+// SYS_SPAWN finds it and given argv the same way, and envp as its
+// environment (NULL: none). The task stays: its
 // id, job, parent, open descriptors (but those marked close-on-exec),
 // directory, terminal, signal mask and pending signals. The rest is
 // new: memory, heap, FPU state, and signal handlers, which become

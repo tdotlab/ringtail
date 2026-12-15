@@ -105,39 +105,71 @@ static int load_image(int node, uintptr_t pd, uintptr_t* entry, uintptr_t* end) 
     return 0;
 }
 
-// Build the initial stack in the top stack page. Returns the user
-// stack pointer.
-static int setup_stack(uintptr_t pd, int argc, const char* const* argv, uintptr_t* sp_out) {
-    uintptr_t base = USER_STACK_TOP - PAGE_SIZE;
-    uintptr_t frame = as_map(pd, base, 1);
-    if (!frame) return -ENOMEM;
-    uint8_t* page = phys_to_virt(frame);
-
+// The stack a program starts with, built in its top two pages: the
+// argument and environment strings, the NULL-terminated envp and argv
+// arrays, then argc, argv and envp as if _start(argc, argv, envp) had
+// just been called, with a zero return address. envp may be NULL.
+#define START_PAGES 2
+static int setup_stack(uintptr_t pd, int argc, const char* const* argv, const char* const* envp, uintptr_t* sp_out) {
+    int envc = 0;
+    while (envp && envp[envc]) {
+        if (envc == ENV_MAX) return -E2BIG;
+        envc++;
+    }
+    const uint32_t size = START_PAGES * PAGE_SIZE;
     const uint32_t word = sizeof(uintptr_t);
-    uint32_t sp = PAGE_SIZE;  // offset into the page
+    uintptr_t base = USER_STACK_TOP - size;
+    uint8_t* img = kmalloc(size);
+    if (!img) return -ENOMEM;
+    memset(img, 0, size);
+    uint32_t sp = size;  // offset into img
+    uint32_t used = 0;
+    uintptr_t uenv[ENV_MAX + 1];
     uintptr_t uargv[ARGV_MAX + 1];
+    int r = 0;
+    for (int i = envc - 1; i >= 0; i--) {
+        uint32_t len = strlen(envp[i]) + 1;
+        if ((used += len) > ENV_MAX_BYTES) { r = -E2BIG; goto out; }
+        sp -= len;
+        memcpy(img + sp, envp[i], len);
+        uenv[i] = base + sp;
+    }
+    used = 0;
     for (int i = argc - 1; i >= 0; i--) {
         uint32_t len = strlen(argv[i]) + 1;
-        if (PAGE_SIZE - sp + len > ARGS_MAX_BYTES) return -E2BIG;
+        if ((used += len) > ARGS_MAX_BYTES) { r = -E2BIG; goto out; }
         sp -= len;
-        memcpy(page + sp, argv[i], len);
+        memcpy(img + sp, argv[i], len);
         uargv[i] = base + sp;
     }
+    uenv[envc] = 0;
     uargv[argc] = 0;
-    sp = ALIGN_DOWN(sp, word) - (uint32_t)(argc + 1) * word;
-    memcpy(page + sp, uargv, (uint32_t)(argc + 1) * word);
+    sp = ALIGN_DOWN(sp, word) - (uint32_t)(envc + 1) * word;
+    memcpy(img + sp, uenv, (uint32_t)(envc + 1) * word);
+    uintptr_t envp_addr = base + sp;
+    sp -= (uint32_t)(argc + 1) * word;
+    memcpy(img + sp, uargv, (uint32_t)(argc + 1) * word);
     uintptr_t argv_addr = base + sp;
 
-    uint32_t a = ALIGN_DOWN(sp - 2 * word, 16);  // where argc goes
-    uintptr_t* w = (uintptr_t*)(page + a);
+    uint32_t a = ALIGN_DOWN(sp - 3 * word, 16);  // where argc goes
+    uintptr_t* w = (uintptr_t*)(img + a);
     w[0] = (uintptr_t)argc;
     w[1] = argv_addr;
+    w[2] = envp_addr;
     w[-1] = 0;  // return address: _start never returns
     *sp_out = base + a - word;
-    return 0;
+    for (uint32_t off = 0; off < size; off += PAGE_SIZE) {
+        uintptr_t frame = as_map(pd, base + off, 1);
+        if (!frame) { r = -ENOMEM; goto out; }
+        memcpy(phys_to_virt(frame), img + off, PAGE_SIZE);
+    }
+out:
+    kfree(img);
+    return r;
 }
 
-int loader_spawn(int at, const char* path, int argc, const char* const* argv, int job, const int std[SPAWN_FDS], int held) {
+int loader_spawn(int at, const char* path, int argc, const char* const* argv, const char* const* envp,
+                 int job, const int std[SPAWN_FDS], int held, unsigned sigign) {
     if (argc < 1 || argc > ARGV_MAX) return -E2BIG;
     int node = diskfs_lookup(at, path);  // referenced, so nobody deletes it while we read it
     if (node < 0) return node;
@@ -147,9 +179,9 @@ int loader_spawn(int at, const char* path, int argc, const char* const* argv, in
     uintptr_t pd = as_create();
     if (!pd) { r = -ENOMEM; goto out; }
     r = load_image(node, pd, &entry, &end);
-    if (!r) r = setup_stack(pd, argc, argv, &sp);
+    if (!r) r = setup_stack(pd, argc, argv, envp, &sp);
     if (r) { as_destroy(pd); goto out; }
-    r = task_create_user(argv[0], pd, entry, sp, end, job, std, held);  // owns pd from here
+    r = task_create_user(argv[0], pd, entry, sp, end, job, std, held, sigign);  // owns pd from here
 out:
     diskfs_unref(node);
     return r;
@@ -157,14 +189,14 @@ out:
 
 // The current task becomes the program at path (SYS_EXEC). The new
 // image is built first, so an error leaves the caller as it was.
-int loader_exec(int at, const char* path, int argc, const char* const* argv, struct regs* regs) {
+int loader_exec(int at, const char* path, int argc, const char* const* argv, const char* const* envp, struct regs* regs) {
     if (argc < 1 || argc > ARGV_MAX) return -E2BIG;
     int node = diskfs_lookup(at, path);
     if (node < 0) return node;
     uintptr_t entry = 0, sp = 0, end = 0;
     uintptr_t pd = as_create();
     int r = pd ? load_image(node, pd, &entry, &end) : -ENOMEM;
-    if (!r) r = setup_stack(pd, argc, argv, &sp);
+    if (!r) r = setup_stack(pd, argc, argv, envp, &sp);
     diskfs_unref(node);
     if (r) {
         if (pd) as_destroy(pd);

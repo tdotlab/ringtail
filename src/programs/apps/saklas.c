@@ -464,7 +464,7 @@ static int cmd_kill(int argc, char** argv) {
     }
     uint32_t id;
     if (parse_uint(argv[a], &id)) return usage("kill");
-    if ((int)id == sys_getpid()) {
+    if ((int)id == sys_getpid() && !sh_trapped(sig)) {
         complain("The shell will not kill itself");
         return 1;
     }
@@ -840,7 +840,11 @@ int main(int argc, char** argv) {
     size_t len = 0, cap = 0;
     for (;;) {
         more = len > 0;
-        if (!more) sh_jobs_notify();
+        if (!more) {
+            sh_jobs_notify();
+            sh_run_traps();
+            if (sh_exit_asked(&st)) return st;
+        }
         prompt();
         int n = read_line(line);
         if (n == -2) return 1;  // no terminal: nothing more to do

@@ -58,9 +58,45 @@ int shos_getpid(void) { return sys_getpid(); }
 int shos_kill(int id, int sig) { return sys_kill(id, sig); }
 void shos_exit(int status) { sys_exit(status); }
 
-int shos_spawn(const char* path, char* const* argv, const int fds[3], int fd3, int how, int lead) {
+// ---- Signals ----
+
+// ign: what a program or copy of the shell started from here ignores:
+// what was ignored at the start (start), and trap ''. Not what the front
+// end ignores for itself. saved: the signals whose handling before the
+// first shos_trap is in before[].
+static unsigned start, ign, saved;
+static sigaction_t before[NSIG];
+
+unsigned shos_ignored(void) {
+    sigaction_t a;
+    for (int s = 1; s < NSIG; s++)
+        if (SIG_EXISTS(s) && sys_sigaction(s, 0, &a) == 0 && a.handler == SIG_IGN) start |= 1u << s;
+    ign = start;
+    return start;
+}
+
+static void on_trap(int sig) {
+    sh_trap_pending[sig] = 1;
+    sh_trap_any = 1;
+}
+
+int shos_trap(int sig, int how) {
+    if (!SIG_EXISTS(sig) || sig == SIGKILL || sig == SIGSTOP) return -EINVAL;
+    unsigned bit = 1u << sig;
+    if (!(saved & bit) && sys_sigaction(sig, 0, &before[sig]) == 0) saved |= bit;
+    if (how == SHT_DEFAULT) {
+        if (saved & bit) sys_sigaction(sig, &before[sig], 0);
+        ign = (ign & ~bit) | (start & bit);
+        return 0;
+    }
+    ign = how == SHT_IGNORE ? ign | bit : ign & ~bit;
+    return signal(sig, how == SHT_IGNORE ? SIG_IGN : on_trap) == SIG_ERR ? -EINVAL : 0;
+}
+
+int shos_spawn(const char* path, char* const* argv, char* const* env, const int fds[3], int fd3, int how, int lead) {
     static const int flags[] = { 0, SPAWN_NEW_JOB | SPAWN_FOREGROUND, SPAWN_NEW_JOB, SPAWN_JOIN };
-    spawn_opts_t o = { flags[how] | (fd3 >= 0 ? SPAWN_FD3 : 0), how == SHJ_JOIN ? lead : 0, { fds[0], fds[1], fds[2] }, fd3 };
+    spawn_opts_t o = { flags[how] | (fd3 >= 0 ? SPAWN_FD3 : 0), how == SHJ_JOIN ? lead : 0, { fds[0], fds[1], fds[2] }, fd3,
+                       (const char* const*)env, ign };
     return sys_spawn_opts(path == SHOS_SELF ? "/SAKLAS" : path, (const char* const*)argv, &o);
 }
 
@@ -84,33 +120,35 @@ int shos_fork(const int fds[3], int how, int lead) {
     }
     for (int fd = 3; fd < MAX_FDS; fd++) sys_close(fd);
     for (int s = 1; s < NSIG; s++)
-        if (SIG_EXISTS(s)) signal(s, SIG_DFL);
+        if (SIG_EXISTS(s)) signal(s, ign >> s & 1 ? SIG_IGN : SIG_DFL);
     sys_sigmask(SIG_SETMASK, 0);
     sh_interrupted = 0;
+    saved = 0;
     return 0;
 }
 
-int shos_exec(const char* path, char* const* argv) {
-    sigaction_t old[NSIG], dfl = { SIG_DFL, 0, 0, 0 };
-    for (int s = 1; s < NSIG; s++)
-        if (SIG_EXISTS(s) && sys_sigaction(s, 0, &old[s]) == 0 && old[s].handler != SIG_DFL) sys_sigaction(s, &dfl, 0);
+int shos_exec(const char* path, char* const* argv, char* const* env) {
+    sigaction_t old[NSIG];
+    for (int s = 1; s < NSIG; s++) {
+        if (!SIG_EXISTS(s) || sys_sigaction(s, 0, &old[s]) < 0) continue;
+        sighandler_t want = ign >> s & 1 ? SIG_IGN : SIG_DFL;
+        if (old[s].handler != want) signal(s, want);
+    }
     for (int fd = SHOS_SAVE_FIRST; fd < SHOS_SAVE_END; fd++) sys_fdflags(fd, FD_CLOEXEC);
-    int e = sys_exec(path == SHOS_SELF ? "/SAKLAS" : path, (const char* const*)argv);
+    int e = sys_exec_env(path == SHOS_SELF ? "/SAKLAS" : path, (const char* const*)argv, (const char* const*)env);
     for (int s = 1; s < NSIG; s++)
-        if (SIG_EXISTS(s) && old[s].handler != SIG_DFL) sys_sigaction(s, &old[s], 0);
+        if (SIG_EXISTS(s)) sys_sigaction(s, &old[s], 0);
     return e;
 }
 
+char* const* shos_environ(void) { return environ; }
+
 int shos_wait(int id, int* sig) {
-    int st = sys_join(id);
+    int st = 0, r = sys_waitpid(id, &st, 0);
+    *sig = 0;
+    if (r < 0) return r;  // -EINTR, whatever signal came; -ESRCH
     *sig = EXIT_SIGNUM(st);
-    if (*sig) return 128 + *sig;
-    // A join cut short says -EINTR. Only the front end's Ctrl+C handler
-    // can do that here, so a program that exited with -4 is not mistaken
-    // for one (the join would say the same again, for ever).
-    if (st == -EINTR && sh_interrupted) return -EINTR;
-    if (st == -ESRCH) return st;
-    return st & 255;
+    return *sig ? 128 + *sig : st & 255;
 }
 
 void shos_job_done(int lead) {

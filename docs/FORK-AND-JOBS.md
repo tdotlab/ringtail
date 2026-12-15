@@ -334,7 +334,9 @@ mark; the descriptors it saves for redirections (10 to 15) are marked
 when its `exec` builtin runs, and a forked stage closes 3 and up after
 setting up 0 to 2. `exectest` also checks bad pointers, E2BIG, and that
 a failed exec leaves nothing behind for the next one. No environment was
-added.
+added then; it came after phase 8, to `spawn` and `exec` together
+(`spawn_opts_t.env`, the third argument of `SYS_EXEC`), along with
+`spawn_opts_t.sigign` for signals the child starts out ignoring.
 
 ## Phase 7: the shell on fork
 

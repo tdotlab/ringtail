@@ -184,7 +184,7 @@ static void accept_client(void) {
 
 static void start(const char* name) {
     const char* argv[] = { name, 0 };
-    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, -1, -1 }, -1 };
+    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, -1, -1 }, -1, 0, 0 };
     int id = sys_spawn_opts(name, argv, &o);
     if (id > 0) started[nstarted++ % 32] = id;
 }

@@ -20,7 +20,7 @@
 static int run(const char* prog, int argc, const char* const* argv, int* status) {
     // Held until it has the terminal: a program that ran first would
     // read as a background job, fail, and end at once.
-    int id = loader_spawn(DISKFS_ROOT, prog, argc, argv, 0, 0, 1);
+    int id = loader_spawn(DISKFS_ROOT, prog, argc, argv, 0, 0, 0, 1, 0);
     if (id < 0) return id;
     tty_set_foreground(console_tty, id);
     task_release(id);

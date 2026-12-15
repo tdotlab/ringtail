@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
         master = fds[0];
         const char* shell[] = { "SAKLAS", 0 };
         const char* const* args = argc > 1 ? (const char* const*)argv + 1 : shell;
-        spawn_opts_t o = { SPAWN_NEW_JOB | SPAWN_FOREGROUND, 0, { fds[1], fds[1], fds[1] }, -1 };
+        spawn_opts_t o = { SPAWN_NEW_JOB | SPAWN_FOREGROUND, 0, { fds[1], fds[1], fds[1] }, -1, 0, 0 };
         child = sys_spawn_opts(args[0], args, &o);
         sys_close(fds[1]);  // the program has it now; when it is done, the master reads end of file
         if (child < 0) {

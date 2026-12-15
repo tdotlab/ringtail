@@ -96,14 +96,17 @@ void syscall_handle(struct regs* r);
 // Program loader (loader.c). Loads an ELF program from the disk (path
 // resolved from directory node at) and starts it in job (0 for a new job of its own), with descriptors 0-2
 // copied from the current task's std[0..2], or the console when std
-// is NULL. Returns the new task id or -errno.
+// is NULL. envp (NULL-terminated, or NULL for none) is its
+// environment. Returns the new task id or -errno.
 #define ARGV_MAX 64
-// held: the task waits for task_release before it runs.
-int loader_spawn(int at, const char* path, int argc, const char* const* argv, int job, const int std[SPAWN_FDS], int held);
+// held: the task waits for task_release before it runs. sigign: the
+// signals it starts out ignoring (SPAWN's sigign).
+int loader_spawn(int at, const char* path, int argc, const char* const* argv, const char* const* envp,
+                 int job, const int std[SPAWN_FDS], int held, unsigned sigign);
 // The current task becomes the program (SYS_EXEC): 0 with regs, its
 // system call frame, set to start it, or -errno with nothing changed.
 struct regs;
-int loader_exec(int at, const char* path, int argc, const char* const* argv, struct regs* regs);
+int loader_exec(int at, const char* path, int argc, const char* const* argv, const char* const* envp, struct regs* regs);
 
 // SYS_KINFO's reports (kinfo.c): 0, or -EINVAL for an unknown one.
 int kinfo_format(int what, sbuf_t* sb);

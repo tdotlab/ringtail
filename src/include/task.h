@@ -96,9 +96,10 @@ int task_create_kernel(const char* name, void (*entry)(void*), void* arg);
 // descriptors, already checked), descriptors 0-2 are copies of those;
 // without, they are the console. A held task does not run until
 // task_release: that gives its creator time to hand it the terminal,
-// which it would otherwise race to read.
+// which it would otherwise race to read. It starts ignoring the
+// signals in sigign (bit 1 << sig); SIGKILL and SIGSTOP stay default.
 int task_create_user(const char* name, uintptr_t pd, uintptr_t ip, uintptr_t sp,
-                     uintptr_t brk, int job, const int std[SPAWN_FDS], int held);
+                     uintptr_t brk, int job, const int std[SPAWN_FDS], int held, unsigned sigign);
 // SYS_FORK: a copy of the current user task, which returns from the
 // system call frame r with 0 where the parent gets the child's id. The
 // copy has its own memory (as_clone) and the same open files, shared

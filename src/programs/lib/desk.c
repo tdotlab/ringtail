@@ -37,7 +37,7 @@ int desk_runnable(const char* path) {
 }
 
 static int spawn(const char* const* argv) {
-    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, -1, -1 }, -1 };
+    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, -1, -1 }, -1, 0, 0 };
     return sys_spawn_opts(argv[0], argv, &o);
 }
 

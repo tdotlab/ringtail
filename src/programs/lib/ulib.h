@@ -62,12 +62,20 @@ static inline int sys_fdtype(int fd) { return SC1(SYS_FDTYPE, fd); }
 static inline int sys_random(void* buf, uint32_t len) { return SC2(SYS_RANDOM, buf, len); }
 static inline int sys_seek(int fd, int32_t off, int whence) { return SC3(SYS_SEEK, fd, off, whence); }
 static inline int sys_list(int index, char* buf, uint32_t size) { return SC3(SYS_LIST, index, buf, size); }
-static inline int sys_spawn(const char* name) { return SC2(SYS_SPAWN, name, 0); }
+// The environment the program was started with (crt0 sets it):
+// NAME=value strings, ending with NULL.
+extern char** environ;
 // argv[0] is conventionally the program name; the list ends with NULL.
-static inline int sys_spawn_args(const char* name, const char* const* argv) { return SC2(SYS_SPAWN, name, argv); }
+// A child gets environ unless o->env says otherwise; an empty list,
+// (const char* const[]){ 0 }, gives it none.
 static inline int sys_spawn_opts(const char* name, const char* const* argv, const spawn_opts_t* o) {
-    return SC3(SYS_SPAWN, name, argv, o);
+    spawn_opts_t c = { 0, 0, { -1, -1, -1 }, -1, 0, 0 };
+    if (o) c = *o;
+    if (!c.env) c.env = (const char* const*)environ;
+    return SC3(SYS_SPAWN, name, argv, &c);
 }
+static inline int sys_spawn(const char* name) { return sys_spawn_opts(name, 0, 0); }
+static inline int sys_spawn_args(const char* name, const char* const* argv) { return sys_spawn_opts(name, argv, 0); }
 static inline int sys_tty_fg(int job) { return SC1(SYS_TTY_FG, job); }
 static inline int sys_wait_job(int job) { return SC1(SYS_WAIT_JOB, job); }
 static inline int sys_kill(int id, int sig) { return SC2(SYS_KILL, id, sig); }
@@ -84,7 +92,12 @@ static inline int sys_join(int id) { return SC1(SYS_JOIN, id); }
 // a WAITED_*, 0 for WAIT_NOHANG with nothing yet, or -errno.
 static inline int sys_waitpid(int id, int* status, int flags) { return SC3(SYS_WAITPID, id, status, flags); }
 static inline int sys_fork(int flags, int job) { return SC2(SYS_FORK, flags, job); }
-static inline int sys_exec(const char* name, const char* const* argv) { return SC2(SYS_EXEC, name, argv); }
+static inline int sys_exec_env(const char* name, const char* const* argv, const char* const* env) {
+    return SC3(SYS_EXEC, name, argv, env);
+}
+static inline int sys_exec(const char* name, const char* const* argv) {
+    return sys_exec_env(name, argv, (const char* const*)environ);
+}
 static inline int sys_fdflags(int fd, int flags) { return SC2(SYS_FDFLAGS, fd, flags); }
 static inline int sys_getpid(void) { return SC0(SYS_GETPID); }
 static inline uint32_t sys_ticks(void) { return (uint32_t)SC0(SYS_TICKS); }
@@ -157,6 +170,9 @@ void fs_error(const char* prog, const char* what, int e);
 // them. Returns 0, or the first letter not in `known`.
 int getflags(int* argc, char** argv, const char* known, char* got);
 static inline int has_flag(const char* got, char c) { return strchr(got, c) != 0; }
+
+// The value of NAME in environ, or 0 if it has none.
+const char* getenv(const char* name);
 
 // Every entry of a directory, read before the caller touches any (so
 // it may delete or create while it walks). Returns a malloc'd array of

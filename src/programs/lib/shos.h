@@ -52,7 +52,9 @@ __attribute__((noreturn)) void shos_exit(int status);
 // that (Ringtail cannot: the child gets the caller's own). fd3, unless it
 // is -1, becomes the child's 3. path is
 // the program, as typed (a bare name is looked up where programs are),
-// or SHOS_SELF for the shell itself. how says which job it goes in:
+// or SHOS_SELF for the shell itself. env is its environment:
+// "NAME=value" strings, ending with 0. It starts with the signals
+// SHT_IGNORE ignored. how says which job it goes in:
 enum {
     SHJ_SAME,    // the caller's own
     SHJ_NEW_FG,  // a new job, given the terminal
@@ -60,17 +62,19 @@ enum {
     SHJ_JOIN,    // the job `lead` leads
 };
 #define SHOS_SELF ((const char*)0)
-int shos_spawn(const char* path, char* const* argv, const int fds[3], int fd3, int how, int lead);
+int shos_spawn(const char* path, char* const* argv, char* const* env, const int fds[3], int fd3, int how, int lead);
 // A copy of the shell, for a subshell: how and lead as for shos_spawn.
 // 0 in the copy, its task id in the caller, or -errno. The copy has
 // fds[0..2] as its 0, 1 and 2 (-1: closed) and nothing else open, and
 // signals as a program starts with them.
 int shos_fork(const int fds[3], int how, int lead);
-// Replaces the shell with a program (exec), path and argv as for
+// Replaces the shell with a program (exec), path, argv and env as for
 // shos_spawn, which keeps the shell's descriptors but the ones it saves
 // redirections in, and starts with signals as a program does. Returns only
 // if that failed: -errno, the shell as it was.
-int shos_exec(const char* path, char* const* argv);
+int shos_exec(const char* path, char* const* argv, char* const* env);
+// The environment the shell started with, as env above.
+char* const* shos_environ(void);
 // Waits for task id to end: its exit status (0-255), with *sig set to
 // the signal that ended it or 0. -EINTR if a signal came first.
 int shos_wait(int id, int* sig);
@@ -88,5 +92,21 @@ enum { SHW_ENDED = 1, SHW_STOPPED, SHW_CONTINUED };
 int shos_job_wait(int lead, int flags, int* sig);
 // Gives the terminal to job `lead`, or takes it back (0).
 int shos_tty_fg(int lead);
+
+// Signals for `trap`, numbered as Linux numbers them (1 to 31).
+// SHT_CATCH: when sig comes, sh_trap_pending[sig] and then sh_trap_any
+// are set (and a call it cut short says -EINTR); the core runs the
+// action later. SHT_IGNORE: sig is ignored, here and in every program
+// and copy of the shell started after. SHT_DEFAULT: back to what it was
+// before the first shos_trap for it (the front end's handling, if any).
+// -EINVAL for a signal that cannot be caught or ignored, or is not one.
+enum { SHT_DEFAULT, SHT_IGNORE, SHT_CATCH };
+int shos_trap(int sig, int how);
+// The signals that were ignored when the shell started (bit sig): a
+// shell that is not interactive leaves them so, whatever trap says.
+// Called once, before any shos_trap.
+unsigned shos_ignored(void);
+extern volatile char sh_trap_pending[32];  // in shcore.c
+extern volatile int sh_trap_any;
 
 #endif

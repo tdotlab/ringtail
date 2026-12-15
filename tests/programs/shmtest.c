@@ -19,7 +19,7 @@ static int frames_free_kb(void) {
 
 static int spawn_role(const char* role, const char* arg, int out) {
     const char* argv[] = { "shmtest", role, arg, 0 };
-    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, out, -1 }, -1 };
+    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { -1, out, -1 }, -1, 0, 0 };
     return sys_spawn_opts("shmtest", argv, &o);
 }
 
@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
     sys_pipe(in);
     sys_pipe(out);
     const char* hold[] = { "shmtest", "hold", ids, 0 };
-    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { in[0], out[1], -1 }, -1 };
+    spawn_opts_t o = { SPAWN_NEW_JOB, 0, { in[0], out[1], -1 }, -1, 0, 0 };
     k = sys_spawn_opts("shmtest", hold, &o);
     sys_close(in[0]);
     sys_close(out[1]);
