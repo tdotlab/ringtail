@@ -2062,6 +2062,7 @@ class _Http(http.server.BaseHTTPRequestHandler):
                "/hints": [b"HTTP/1.1 103 Early Hints\r\nLink: </x.css>\r\n\r\n", b"HTTP/1.1 100 Continue\r\n\r\n"
                           b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nafter a hint\n"],
                "/nothing": [b"HTTP/1.1 204 No Content\r\n\r\n"],
+               "/length-huge": [b"HTTP/1.1 200 OK\r\nContent-Length: 4294967301\r\n\r\nhello, and the rest"],
                "/unsized": [b"HTTP/1.1 200 OK\r\n\r\n", b"as long as ", b"it lasts\n"],
                "/cut": [b"HTTP/1.1 200 OK\r\n\r\n", b"as long as ", b"it lasts\n"]}
         if self.path in raw:
@@ -4222,6 +4223,9 @@ def http11_tests(m, t, base, fetch="fetch"):
             and "exit status 1" in out, out)
     out = plain(m.run(fetch + " %s/chunked-huge" % base, timeout=20))
     t.check("or does not fit in 32 bits", "malformed" in out and "exit status 1" in out, out)
+    out = plain(m.run(fetch + " -o huge.bin %s/length-huge" % base, timeout=20))
+    t.check("nor a stated length, which is not taken for a short one", 'a length of "4294967301" is not one it can take' in out
+            and "saved" not in out and "exit status 1" in out, out)
     out = plain(m.run(fetch + " %s/gzip" % base, timeout=20))
     t.check("an encoding fetch does not know is turned down", 'transfer encoding "gzip, chunked" is not supported' in out, out)
     out = plain(m.run(fetch + " -i %s/hints" % base, timeout=20))
@@ -4299,6 +4303,7 @@ def _test_pki(work):
         open(kf, "w").write(key_pem)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.set_ecdh_curve("X25519")  # the one the guest has; some Pythons leave it out unless asked
         ctx.load_cert_chain(cf, kf)
         return ctx
 
@@ -4784,6 +4789,13 @@ def tcp_tests(m, t):
         t.check("fetch refuses other schemes", "only http and https" in out, out)
         out = plain(m.run("fetch -o big.bin %s/big.bin" % url, timeout=60))
         t.check("fetch -o saves a big file", "saved 300000 bytes to big.bin" in out, out)
+        # Room for all but the last of its 586 sectors.
+        m.run("yes | head -c 299520 > room; yes | head -c 20000000 > fill; rm room", timeout=120)
+        out = plain(m.run("fetch -o cut.bin %s/big.bin" % url, timeout=60))
+        t.check("fetch -o says when the disk fills on the last piece", "fetch: cut.bin: disk full" in out and "saved" not in out
+                and "exit status 1" in out, out)
+        t.check("and leaves no file", "no such file" in plain(m.run("cat cut.bin")))
+        m.run("rm fill")
         out = plain(m.run("wc big.bin"))
         t.check("all of it", "300000 big.bin" in out, out)
         http11_tests(m, t, "http://" + url)
@@ -4843,6 +4855,8 @@ def tcp_tests(m, t):
                 'href="My%20Notes.txt"' in out and 'href="sub/"' in out and "(6 bytes)" in out, out)
         out = get("/sub")
         t.check("a directory without a slash is sent to the one with it", "indexed page" in out, out)
+        out = get("//sub", "-i")
+        t.check("on this server, however many slashes it starts with", "Location: /sub/\n" in out and "indexed page" in out, out)
         t.check("a name with a space", get("/My%20Notes.txt").strip() == "hello", get("/My%20Notes.txt"))
         t.check("a missing file is a 404", "HTTP 404" in get("/nope"), get("/nope"))
         for bad in ["/../x", "/%2e%2e/x", "/sub%2f..%2fhi.txt", "/sub/../hi.txt"]:
@@ -4856,6 +4870,10 @@ def tcp_tests(m, t):
         t.check("garbage is a 400", "400 Bad Request" in out, out)
         out = get("/hi.txt")
         t.check("and httpd still answers after it", out.strip() == "hello", out)
+        # A client that never finishes asking, but never goes quiet for long.
+        start = time.time()
+        out = plain(m.run("(for i in 1 2 3 4 5 6; do echo x; sleep 3; done) | nc 127.0.0.1 8080", timeout=60))
+        t.check("a request sent a little at a time is cut off after 10 s", "408" in out and time.time() - start < 40, out)
         if srv:
             out = m.run("kill " + srv.group(1))
             t.check("httpd can be killed", "Sent SIGTERM" in out, out)

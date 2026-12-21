@@ -291,23 +291,28 @@ static uint8_t* dir_sector(uint32_t lba, int dirty) {
     return dcache_data[slot];
 }
 
+// A sector that would not write stays dirty for the next commit: the
+// others did land, and an entry on the disk must not go on naming
+// clusters the disk's FAT calls free.
 static int commit(void) {
     int err = 0;
     for (uint32_t s = 0; s < fat_sectors; s++) {
         if (!fat_dirty[s]) continue;
+        int bad = 0;
         for (uint32_t f = 0; f < num_fats; f++)
-            if (ata_write(fat_start + f * fat_sectors + s, 1, (uint8_t*)fat + s * SECTOR) != 0) err = -EIO;
-        fat_dirty[s] = 0;
+            if (ata_write(fat_start + f * fat_sectors + s, 1, (uint8_t*)fat + s * SECTOR) != 0) bad = 1;
+        if (bad) err = -EIO;
+        else fat_dirty[s] = 0;
     }
     for (uint32_t s = 0; s < root_sectors; s++) {
         if (!root_dirty[s]) continue;
         if (ata_write(root_start + s, 1, root + s * SECTOR) != 0) err = -EIO;
-        root_dirty[s] = 0;
+        else root_dirty[s] = 0;
     }
     for (int i = 0; i < DCACHE; i++) {
         if (!dcache[i].dirty) continue;
         if (ata_write(dcache[i].lba, 1, dcache_data[i]) != 0) err = -EIO;
-        dcache[i].dirty = 0;
+        else dcache[i].dirty = 0;
     }
     if (ata_flush() != 0) err = -EIO;
     return err;
@@ -875,6 +880,7 @@ static int32_t walk_to(walk_t* w, uint8_t* e, uint32_t ci, int extend) {
             else set_first(e, c);
             w->cur = c;
         }
+        if (!valid_cluster(w->cur)) return -EIO;  // the entry's first cluster, from the disk
         if (w->idx == ci) return (int32_t)w->cur;
         uint32_t next = fat_get(w->cur);
         w->prev = w->cur;
@@ -1276,14 +1282,16 @@ int diskfs_pread(int node, void* buf, uint32_t len, uint32_t off) {
     return done ? (int)done : err;
 }
 
-int diskfs_pwrite(int node, const void* buf, uint32_t len, uint32_t off) {
+// At *off, or with append at the end of the file, which *off is set to.
+static int pwrite_at(int node, const void* buf, uint32_t len, uint32_t* off, int append) {
     LOCK();
     uint8_t e[32];
     int r;
     if (!file_ok(node)) r = -EBADF;
     else if (ent_get(file_loc(node), e)) r = -EIO;
     else {
-        r = write_range(e, buf, len, off);
+        if (append) *off = entry_size(e);
+        r = write_range(e, buf, len, *off);
         if (r > 0) stamp_write(e);
         int err = ent_put(file_loc(node), e);
         int c = commit();
@@ -1293,6 +1301,9 @@ int diskfs_pwrite(int node, const void* buf, uint32_t len, uint32_t off) {
     UNLOCK();
     return r;
 }
+
+int diskfs_pwrite(int node, const void* buf, uint32_t len, uint32_t off) { return pwrite_at(node, buf, len, &off, 0); }
+int diskfs_append(int node, const void* buf, uint32_t len, uint32_t* off) { return pwrite_at(node, buf, len, off, 1); }
 
 static int truncate_locked(uint8_t* e, uint32_t len) {
     uint32_t size = entry_size(e);

@@ -388,8 +388,11 @@ static void ip_input(const uint8_t* eth, const uint8_t* p, uint32_t len) {
     if (len < IP_HLEN || (p[0] >> 4) != 4) { st.dropped++; return; }
     uint32_t ihl = (p[0] & 15) * 4u, total = get16(p + 2);
     // The frame may carry padding after the packet, but never less
-    // than the packet says it holds.
-    if (ihl < IP_HLEN || total < ihl || total > len || inet_csum(p, ihl) != 0) { st.dropped++; return; }
+    // than the packet says it holds. A packet over the MTU does not
+    // belong on this network (the card lets a few such bytes by, and
+    // over loopback nobody can send one): an echo of it would not fit
+    // the transmit buffer.
+    if (ihl < IP_HLEN || total < ihl || total > len || total > ETH_MTU || inet_csum(p, ihl) != 0) { st.dropped++; return; }
     uint32_t src = get32(p + 12), dst = get32(p + 16);
     if (eth) {
         // Nothing from outside may claim to be loopback, or us, or a group.

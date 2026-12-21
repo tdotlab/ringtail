@@ -29,6 +29,7 @@ static int passed, failed;
 static uint8_t disk[MAX_SECTORS * 512];
 static uint32_t disk_sectors;
 static int writes_left = -1;  // -1: never fail
+static int fail_one = -1;     // this many writes from now, one fails
 static uint32_t flushes;
 
 // The clock diskfs stamps with, set by the tests.
@@ -52,6 +53,7 @@ int ata_write(uint32_t lba, uint32_t count, const void* buf) {
     if (lba + count > disk_sectors) return -EIO;
     if (writes_left == 0) return -EIO;
     if (writes_left > 0) writes_left--;
+    if (fail_one >= 0 && fail_one-- == 0) return -EIO;
     memcpy(disk + lba * 512, buf, count * 512);
     return 0;
 }
@@ -352,6 +354,73 @@ static void test_io_errors(void) {
     CHECK(made == 512 - 2, "the root directory fills at its entry count");
     CHECK(diskfs_create(DISKFS_ROOT, "ONEMORE.TXT") == -ENOSPC, "and then create is -ENOSPC");
     CHECK(diskfs_mkdir(DISKFS_ROOT, "ONEMORE") == -ENOSPC, "and so is mkdir");
+}
+
+// The 32 bytes on the disk of the root entry with this raw 8.3 name.
+static uint8_t* raw_entry(const char* raw) {
+    for (uint32_t at = 0; at + 32 <= disk_sectors * 512; at += 32)
+        if (!memcmp(disk + at, raw, 11)) return disk + at;
+    return 0;
+}
+
+// What a write could not put on the disk goes there with the next one.
+static void test_write_retried(void) {
+    static char big[3000], back[3000];
+    memset(big, 'b', sizeof big);
+    // Six sectors of data, then two FATs and the root: fail each in turn.
+    int lost = 0, failed_at_all = 0;
+    for (int nth = 0; nth < 12; nth++) {
+        format(16384, 1);
+        diskfs_init();
+        int node = diskfs_create(DISKFS_ROOT, "GROW.TXT");
+        fail_one = nth;
+        int r = diskfs_pwrite(node, big, sizeof big, 0);
+        fail_one = -1;
+        failed_at_all += r < 0;
+        uint32_t size = diskfs_size(node);
+        diskfs_unref(node);
+        touch("OTHER.TXT");  // anything that commits
+        diskfs_init();
+        memset(back, 0, sizeof back);
+        if (read_all("GROW.TXT", back, sizeof back) != (int)size || memcmp(back, big, size)) lost++;
+    }
+    CHECK(failed_at_all > 0, "writes that failed part way");
+    CHECK(lost == 0, "are finished by the next one that works");
+}
+
+// The first cluster in an entry comes from the disk like any other link.
+static void test_bad_first_cluster(void) {
+    static const uint16_t bad[] = { 1, 0xFFF0, 0xFFF7, 0xFFFF };
+    char buf[16];
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        format(16384, 1);
+        diskfs_init();
+        diskfs_write_file(DISKFS_ROOT, "BAD.TXT", "contents", 8);
+        uint8_t* e = raw_entry("BAD     TXT");
+        CHECK(e != 0, "the entry is on the disk");
+        if (!e) return;
+        put16(e + 26, bad[i]);
+        diskfs_init();
+        int node = diskfs_lookup(DISKFS_ROOT, "BAD.TXT");
+        CHECK(node >= 0, "a file whose first cluster is off the disk opens");
+        CHECK(diskfs_pread(node, buf, 8, 0) == -EIO, "reading it is -EIO");
+        CHECK(diskfs_pwrite(node, "new", 3, 0) == -EIO, "and so is writing it");
+        diskfs_unref(node);
+    }
+}
+
+static void test_append(void) {
+    format(16384, 1);
+    diskfs_init();
+    diskfs_write_file(DISKFS_ROOT, "LOG.TXT", "one\n", 4);
+    int node = diskfs_lookup(DISKFS_ROOT, "LOG.TXT");
+    uint32_t off = 99;
+    CHECK(diskfs_append(node, "two\n", 4, &off) == 4 && off == 4, "append writes at the end and says where that was");
+    CHECK(diskfs_append(node, "three\n", 6, &off) == 6 && off == 8, "and again at the new end");
+    diskfs_unref(node);
+    char buf[32] = {0};
+    CHECK(read_all("LOG.TXT", buf, sizeof buf) == 14 && !strcmp(buf, "one\ntwo\nthree\n"), "nothing is overwritten");
+    CHECK(diskfs_append(-1, "x", 1, &off) == -EBADF, "append to no file is -EBADF");
 }
 
 static int count_entries(int dir) {
@@ -873,6 +942,9 @@ int main(void) {
     test_basic();
     test_full_disk();
     test_io_errors();
+    test_write_retried();
+    test_bad_first_cluster();
+    test_append();
     test_bad_volumes();
     test_dirs();
     test_rename();

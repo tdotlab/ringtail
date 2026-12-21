@@ -34,6 +34,9 @@ int diskfs_stat(int at, const char* path, dirent_t* d);  // d->name is the last 
 uint32_t diskfs_size(int node);
 int diskfs_pread(int node, void* buf, uint32_t len, uint32_t off);
 int diskfs_pwrite(int node, const void* buf, uint32_t len, uint32_t off);
+// Writes at the end of the file, wherever that is once no one else is
+// writing, and puts that place in *off.
+int diskfs_append(int node, const void* buf, uint32_t len, uint32_t* off);
 int diskfs_truncate(int node, uint32_t len);
 // Replace a file's contents in one step, creating it if needed.
 // The new data is written to fresh clusters before the directory

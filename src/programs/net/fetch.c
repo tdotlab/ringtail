@@ -66,12 +66,12 @@ static int strstr_scheme(const char* s) {
 }
 
 // A number at the start of s, ended by anything but a digit: 0, or -1.
-static int parse_uint_prefix(const char* s, int* out) {
-    uint32_t v = 0;
+static int parse_uint_prefix(const char* s, uint32_t* out) {
+    uint64_t v = 0;
     const char* p = s;
     for (; *p >= '0' && *p <= '9' && p - s < 10; p++) v = v * 10 + (uint32_t)(*p - '0');
-    if (p == s || (*p >= '0' && *p <= '9')) return -1;
-    *out = (int)v;
+    if (p == s || (*p >= '0' && *p <= '9') || v > 0xFFFFFFFFu) return -1;
+    *out = (uint32_t)v;
     return 0;
 }
 
@@ -182,6 +182,18 @@ static int write_all(const char* p, uint32_t n) {
     if (!tls) return sock_write(0, p, n);
     int r = tls_write(tls, p, n);
     return r < 0 ? r : 0;
+}
+
+// Write all of a piece of the body. A disk with no room left takes part
+// of it, and says why only when asked for the rest. 0, or a negative errno.
+static int put_out(int fd, const char* p, uint32_t n) {
+    while (n) {
+        int w = sys_write(fd, p, n);
+        if (w <= 0) return w ? w : -EIO;
+        p += w;
+        n -= (uint32_t)w;
+    }
+    return 0;
 }
 
 static void hang_up(void) {
@@ -482,7 +494,8 @@ int main(int argc, char** argv) {
     uint32_t origin_port = port;
     int origin_secure = secure;
 
-    int status = 0, redirects = 0;
+    uint32_t status = 0;
+    int redirects = 0;
     for (;;) {
         uint32_t ip = 0;
         sock = dial(host, (int)port, 10000, &ip);
@@ -615,7 +628,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
             chunked = 1;
-        } else if (cl) sized = !parse_uint_prefix(cl, (int*)&want);
+        } else if (cl) {
+            if (parse_uint_prefix(cl, &want)) {
+                cut_line(cl);
+                dprintf(STDERR_FILENO, "fetch: a length of \"%s\" is not one it can take\n", cl);
+                return 1;
+            }
+            sized = 1;
+        }
 
         int fd = STDOUT_FILENO;
         if (out) {
@@ -634,7 +654,7 @@ int main(int argc, char** argv) {
             if (chunked && n > 0) n = dechunk(p, n);
             if (n > 0) {
                 if (sized && got + (uint32_t)n > want) n = (int)(want - got);
-                int w = sys_write(fd, p, (uint32_t)n);
+                int w = put_out(fd, p, (uint32_t)n);
                 if (w < 0) {
                     dprintf(STDERR_FILENO, "fetch: %s: %s\n", out ? out : "output", strerror(w));
                     fail = 1;
