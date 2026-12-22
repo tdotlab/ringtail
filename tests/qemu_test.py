@@ -2327,10 +2327,6 @@ def script_tests(m, t):
     t.check("a loop at the end of a pipeline reads what the program writes", out == "<a>\n<b>\n<c>", out)
     out = run("x=1; (x=2; echo in $x); echo out $x")
     t.check("a subshell keeps its variables to itself", out == "in 2\nout 1", out)
-    run("printf 'cat <<E\\n$(' > hd.sh")
-    out = run("sh hd.sh; echo status $?")
-    t.check("a here-document that ends inside $( is an error, not a crash", "bad substitution" in out and out.endswith("status 2"), out)
-    run("rm hd.sh")
     out = run("for f in a.txt b.c; do case $f in *.txt) echo text;; *) echo other;; esac; done")
     t.check("case picks the pattern", out == "text\nother", out)
     out = run("ls nosuch 2> err.txt; cat err.txt")
@@ -2341,6 +2337,10 @@ def script_tests(m, t):
     t.check("a script's cd stays in the script", out == "/shtest", out)
     out = run("history | grep -c fact")
     t.check("a console built-in feeds a pipeline from inside the shell (the line with fact, and this one)", out == "2", out)
+    run("printf 'cat <<E\\n$(' > hd.sh")
+    out = run("sh hd.sh; echo status $?")
+    t.check("a here-document that ends inside $( is an error, not a crash", "bad substitution" in out and out.endswith("status 2"), out)
+    run("rm hd.sh")
 
     # Here-documents bigger than a pipe holds come from a shell of their own.
     run("seq 1 1500 > nums")
