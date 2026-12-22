@@ -1509,7 +1509,10 @@ static int raw_end(const char* p, int i, int n, int dq) {
     amark_t m = amark();
     scan_dollar(&L, dq);
     arelease(m);
-    return L.err ? n : L.i;
+    if (!L.err) return L.i;
+    say("bad substitution: %s", L.emsg);
+    sh_abort(2);
+    return -1;
 }
 
 static int ex_dq(xbuf_t* x, const char* p, int i, int n) {  // after the opening quote
@@ -1918,6 +1921,7 @@ static int ex_dollar(xbuf_t* x, const char* p, int i, int n, int q) {  // at the
     char c = p[i + 1];
     if (c == '(' || c == '{') {
         int end = raw_end(p, i, n, q);
+        if (end < 0) return n;
         if (c == '{') {
             ex_brace(x, p + i + 2, end - 1 - (i + 2), q);
         } else if (i + 2 < n && p[i + 2] == '(') {

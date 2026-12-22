@@ -2327,6 +2327,10 @@ def script_tests(m, t):
     t.check("a loop at the end of a pipeline reads what the program writes", out == "<a>\n<b>\n<c>", out)
     out = run("x=1; (x=2; echo in $x); echo out $x")
     t.check("a subshell keeps its variables to itself", out == "in 2\nout 1", out)
+    run("printf 'cat <<E\\n$(' > hd.sh")
+    out = run("sh hd.sh; echo status $?")
+    t.check("a here-document that ends inside $( is an error, not a crash", "bad substitution" in out and out.endswith("status 2"), out)
+    run("rm hd.sh")
     out = run("for f in a.txt b.c; do case $f in *.txt) echo text;; *) echo other;; esac; done")
     t.check("case picks the pattern", out == "text\nother", out)
     out = run("ls nosuch 2> err.txt; cat err.txt")
@@ -3090,6 +3094,11 @@ def gnu_text_tests(m, t):
     t.check("sed names a missing label, status 4", "can't find label" in out and rc == 4, out)
     out, rc = st("sed -n p -l x gt.txt")
     t.check("sed -l wants a number", "invalid line length" in out and rc == 1, out)
+    m.run("sleep 4 < gt.txt &")
+    out, rc = st("sed -i s/one/1/ gt.txt")
+    t.check("sed -i of a file another program has open says so", out == "sed: gt.txt: busy" and rc == 4, out)
+    t.check("and leaves it, and nothing else, there", run("cat gt.txt").rstrip("\n") == "one\ntwo" and "no such file" in run("cat gt.txt.sedtmp"))
+    m.run("wait")
     out, rc = st("sed -i.orig 's/one/1/' gt.txt")
     t.check("sed -i with a suffix keeps the original", out == "" and run("cat gt.txt").rstrip("\n") == "1\ntwo" and run("cat gt.txt.orig").rstrip("\n") == "one\ntwo", out)
     run("rm gt.txt.orig")
@@ -3805,6 +3814,11 @@ def gnu_text_tests(m, t):
         t.check(f"split {c}: not here, said so, status 2", out == f"split: option '{name}' is not supported" and rc == 2, str((out, rc)))
     out, rc = st("ls | wc -l")
     t.check("and none of them wrote a piece", out.strip() == "1" and rc == 0, str((out, rc)))
+    run("cp f XAA")
+    out, rc = st("split -l 1 XAA")
+    t.check("split knows its input by another spelling", out == "split: 'xaa' would overwrite input; aborting" and rc == 1, out)
+    t.check("and leaves it whole", run("cmp f XAA") == "")
+    run("rm XAA")
     out, rc = st("split -e -u -l 5 f e")
     t.check("-e and -u are taken, they matter only with -n", out == "" and rc == 0, str((out, rc)))
     out, rc = st("cat eaa eac")
@@ -4795,6 +4809,11 @@ def tcp_tests(m, t):
         t.check("fetch -o says when the disk fills on the last piece", "fetch: cut.bin: disk full" in out and "saved" not in out
                 and "exit status 1" in out, out)
         t.check("and leaves no file", "no such file" in plain(m.run("cat cut.bin")))
+        srv, nc_port = _one_shot(lambda c: c.sendall(BIG))
+        out = plain(m.run("nc 10.0.2.2 %d > cut.bin" % nc_port, timeout=60))
+        srv.close()
+        t.check("and nc says so too", "nc: write error: disk full" in out and "exit status 1" in out, out)
+        m.run("rm cut.bin")
         m.run("rm fill")
         out = plain(m.run("wc big.bin"))
         t.check("all of it", "300000 big.bin" in out, out)
@@ -5336,6 +5355,8 @@ sector = "{hello}"
           ("echo written once > once.txt", "", 10),
           ("cat once.txt", "written once", 10),
           ("run hello", "hello: I/O error", 10),
+          ("sed -i s/a/b/ hello", "sed: read error on hello: I/O error", 10),
+          ("test -s hello && ls hello.sedtmp", "hello.sedtmp: no such file", 10),
           ("echo after the bad sector > after.txt", "", 10),
           ("cat after.txt WELCOME.TXT", "after the bad sector\nWelcome to Ringtail.", 10)])
 
