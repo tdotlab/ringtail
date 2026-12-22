@@ -221,7 +221,9 @@ static int serve(int c, char* method_line, uint32_t* sent) {
     if (d.flags & DIRENT_DIR) {
         if (!slash && rel[0]) {
             char where[PATH_MAX + 2];
-            snprintf(where, sizeof where, "%s/", url);
+            const char* u = url;
+            while (u[1] == '/') u++;  // "//name/" would send the client to a host called name
+            snprintf(where, sizeof where, "%s/", u);
             head(c, 301, "text/plain", 0, where);
             return 301;
         }
@@ -260,12 +262,15 @@ static int complete(uint32_t have) {
 }
 
 // Read the request up to its blank line. The length of the first line is
-// returned (its end marked with a 0), or a negative errno or -1.
+// returned (its end marked with a 0), or a negative errno or -1. The
+// time limit is for all of it: a client that sent a byte now and then
+// would otherwise keep everyone else out for hours.
 static int read_request(int c) {
-    uint32_t have = 0;
+    uint32_t have = 0, start = sys_ticks();
     for (;;) {
         pollfd_t pf = { c, POLLIN, 0 };
-        int r = sys_pollfd(&pf, 1, HEADER_MS);
+        uint32_t took = (sys_ticks() - start) * 10;  // 100 ticks a second
+        int r = took < HEADER_MS ? sys_pollfd(&pf, 1, (int)(HEADER_MS - took)) : 0;
         if (r < 0) return r;
         if (r == 0) return -ETIMEDOUT;
         r = sys_read(c, req + have, REQ_MAX - have);

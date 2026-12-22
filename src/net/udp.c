@@ -33,6 +33,7 @@ static struct socket* socks[UDP_SOCKETS];
 static struct { uint32_t in, out, closed, overflow; } us;
 
 static struct socket* by_port(uint16_t port) {
+    if (!port) return 0;  // what a socket has until it is bound
     for (int i = 0; i < UDP_SOCKETS; i++)
         if (socks[i] && socks[i]->port == port) return socks[i];
     return 0;

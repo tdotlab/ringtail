@@ -2062,6 +2062,7 @@ class _Http(http.server.BaseHTTPRequestHandler):
                "/hints": [b"HTTP/1.1 103 Early Hints\r\nLink: </x.css>\r\n\r\n", b"HTTP/1.1 100 Continue\r\n\r\n"
                           b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nafter a hint\n"],
                "/nothing": [b"HTTP/1.1 204 No Content\r\n\r\n"],
+               "/length-huge": [b"HTTP/1.1 200 OK\r\nContent-Length: 4294967301\r\n\r\nhello, and the rest"],
                "/unsized": [b"HTTP/1.1 200 OK\r\n\r\n", b"as long as ", b"it lasts\n"],
                "/cut": [b"HTTP/1.1 200 OK\r\n\r\n", b"as long as ", b"it lasts\n"]}
         if self.path in raw:
@@ -2336,6 +2337,10 @@ def script_tests(m, t):
     t.check("a script's cd stays in the script", out == "/shtest", out)
     out = run("history | grep -c fact")
     t.check("a console built-in feeds a pipeline from inside the shell (the line with fact, and this one)", out == "2", out)
+    run("printf 'cat <<E\\n$(' > hd.sh")
+    out = run("sh hd.sh; echo status $?")
+    t.check("a here-document that ends inside $( is an error, not a crash", "bad substitution" in out and out.endswith("status 2"), out)
+    run("rm hd.sh")
 
     # Here-documents bigger than a pipe holds come from a shell of their own.
     run("seq 1 1500 > nums")
@@ -3089,6 +3094,11 @@ def gnu_text_tests(m, t):
     t.check("sed names a missing label, status 4", "can't find label" in out and rc == 4, out)
     out, rc = st("sed -n p -l x gt.txt")
     t.check("sed -l wants a number", "invalid line length" in out and rc == 1, out)
+    m.run("sleep 4 < gt.txt &")
+    out, rc = st("sed -i s/one/1/ gt.txt")
+    t.check("sed -i of a file another program has open says so", out == "sed: gt.txt: busy" and rc == 4, out)
+    t.check("and leaves it, and nothing else, there", run("cat gt.txt").rstrip("\n") == "one\ntwo" and "no such file" in run("cat gt.txt.sedtmp"))
+    m.run("wait")
     out, rc = st("sed -i.orig 's/one/1/' gt.txt")
     t.check("sed -i with a suffix keeps the original", out == "" and run("cat gt.txt").rstrip("\n") == "1\ntwo" and run("cat gt.txt.orig").rstrip("\n") == "one\ntwo", out)
     run("rm gt.txt.orig")
@@ -3804,6 +3814,11 @@ def gnu_text_tests(m, t):
         t.check(f"split {c}: not here, said so, status 2", out == f"split: option '{name}' is not supported" and rc == 2, str((out, rc)))
     out, rc = st("ls | wc -l")
     t.check("and none of them wrote a piece", out.strip() == "1" and rc == 0, str((out, rc)))
+    run("cp f XAA")
+    out, rc = st("split -l 1 XAA")
+    t.check("split knows its input by another spelling", out == "split: 'xaa' would overwrite input; aborting" and rc == 1, out)
+    t.check("and leaves it whole", run("cmp f XAA") == "")
+    run("rm XAA")
     out, rc = st("split -e -u -l 5 f e")
     t.check("-e and -u are taken, they matter only with -n", out == "" and rc == 0, str((out, rc)))
     out, rc = st("cat eaa eac")
@@ -4222,6 +4237,9 @@ def http11_tests(m, t, base, fetch="fetch"):
             and "exit status 1" in out, out)
     out = plain(m.run(fetch + " %s/chunked-huge" % base, timeout=20))
     t.check("or does not fit in 32 bits", "malformed" in out and "exit status 1" in out, out)
+    out = plain(m.run(fetch + " -o huge.bin %s/length-huge" % base, timeout=20))
+    t.check("nor a stated length, which is not taken for a short one", 'a length of "4294967301" is not one it can take' in out
+            and "saved" not in out and "exit status 1" in out, out)
     out = plain(m.run(fetch + " %s/gzip" % base, timeout=20))
     t.check("an encoding fetch does not know is turned down", 'transfer encoding "gzip, chunked" is not supported' in out, out)
     out = plain(m.run(fetch + " -i %s/hints" % base, timeout=20))
@@ -4299,6 +4317,7 @@ def _test_pki(work):
         open(kf, "w").write(key_pem)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.set_ecdh_curve("X25519")  # the one the guest has; some Pythons leave it out unless asked
         ctx.load_cert_chain(cf, kf)
         return ctx
 
@@ -4784,6 +4803,18 @@ def tcp_tests(m, t):
         t.check("fetch refuses other schemes", "only http and https" in out, out)
         out = plain(m.run("fetch -o big.bin %s/big.bin" % url, timeout=60))
         t.check("fetch -o saves a big file", "saved 300000 bytes to big.bin" in out, out)
+        # Room for all but the last of its 586 sectors.
+        m.run("yes | head -c 299520 > room; yes | head -c 20000000 > fill; rm room", timeout=120)
+        out = plain(m.run("fetch -o cut.bin %s/big.bin" % url, timeout=60))
+        t.check("fetch -o says when the disk fills on the last piece", "fetch: cut.bin: disk full" in out and "saved" not in out
+                and "exit status 1" in out, out)
+        t.check("and leaves no file", "no such file" in plain(m.run("cat cut.bin")))
+        srv, nc_port = _one_shot(lambda c: c.sendall(BIG))
+        out = plain(m.run("nc 10.0.2.2 %d > cut.bin" % nc_port, timeout=60))
+        srv.close()
+        t.check("and nc says so too", "nc: write error: disk full" in out and "exit status 1" in out, out)
+        m.run("rm cut.bin")
+        m.run("rm fill")
         out = plain(m.run("wc big.bin"))
         t.check("all of it", "300000 big.bin" in out, out)
         http11_tests(m, t, "http://" + url)
@@ -4843,6 +4874,8 @@ def tcp_tests(m, t):
                 'href="My%20Notes.txt"' in out and 'href="sub/"' in out and "(6 bytes)" in out, out)
         out = get("/sub")
         t.check("a directory without a slash is sent to the one with it", "indexed page" in out, out)
+        out = get("//sub", "-i")
+        t.check("on this server, however many slashes it starts with", "Location: /sub/\n" in out and "indexed page" in out, out)
         t.check("a name with a space", get("/My%20Notes.txt").strip() == "hello", get("/My%20Notes.txt"))
         t.check("a missing file is a 404", "HTTP 404" in get("/nope"), get("/nope"))
         for bad in ["/../x", "/%2e%2e/x", "/sub%2f..%2fhi.txt", "/sub/../hi.txt"]:
@@ -4856,6 +4889,10 @@ def tcp_tests(m, t):
         t.check("garbage is a 400", "400 Bad Request" in out, out)
         out = get("/hi.txt")
         t.check("and httpd still answers after it", out.strip() == "hello", out)
+        # A client that never finishes asking, but never goes quiet for long.
+        start = time.time()
+        out = plain(m.run("(for i in 1 2 3 4 5 6; do echo x; sleep 3; done) | nc 127.0.0.1 8080", timeout=60))
+        t.check("a request sent a little at a time is cut off after 10 s", "408" in out and time.time() - start < 40, out)
         if srv:
             out = m.run("kill " + srv.group(1))
             t.check("httpd can be killed", "Sent SIGTERM" in out, out)
@@ -5318,6 +5355,8 @@ sector = "{hello}"
           ("echo written once > once.txt", "", 10),
           ("cat once.txt", "written once", 10),
           ("run hello", "hello: I/O error", 10),
+          ("sed -i s/a/b/ hello", "sed: read error on hello: I/O error", 10),
+          ("test -s hello && ls hello.sedtmp", "hello.sedtmp: no such file", 10),
           ("echo after the bad sector > after.txt", "", 10),
           ("cat after.txt WELCOME.TXT", "after the bad sector\nWelcome to Ringtail.", 10)])
 

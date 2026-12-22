@@ -1164,6 +1164,10 @@ static void edit_in_place(const char* name) {
         sys_close(fd);
         if (cur_fd > STDERR_FILENO) sys_close(cur_fd);
         cur_fd = -1;
+        if (in.err) {  // only part of it was read: the file stays as it is
+            sys_delete(tmp);
+            return;
+        }
         if (suffix && *suffix) {
             char bak[PATH_MAX + 64];
             snprintf(bak, sizeof bak, "%s%s", name, suffix);
@@ -1176,7 +1180,13 @@ static void edit_in_place(const char* name) {
                 return;
             }
         } else {
-            sys_delete(name);
+            int r = sys_delete(name);
+            if (r < 0) {  // another program has it open
+                fs_error("sed", name, r);
+                status = 4;
+                sys_delete(tmp);
+                return;
+            }
         }
         int r = sys_rename(tmp, name);
         if (r < 0) {

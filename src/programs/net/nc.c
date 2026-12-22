@@ -27,6 +27,20 @@ static int send_all(const char* p, uint32_t n) {
     return r < 0 ? r : 0;
 }
 
+// What came, to standard output, all of it: a disk that fills up takes part.
+static int put_out(const char* p, uint32_t n) {
+    while (n) {
+        int w = sys_write(STDOUT_FILENO, p, n);
+        if (w <= 0) {
+            if (w != -EPIPE) dprintf(STDERR_FILENO, "nc: write error: %s\n", w ? strerror(w) : "no progress");
+            return -1;
+        }
+        p += w;
+        n -= (uint32_t)w;
+    }
+    return 0;
+}
+
 // The terminal, raw: keys arrive one by one, and the line being typed
 // is ours to echo and edit, so that what comes from the other end can
 // be printed above it without the two getting mixed up.
@@ -138,7 +152,7 @@ int main(int argc, char** argv) {
             }
             // Above the line being typed: take it off, print, put it back.
             if (len) print("\r\x1b[K");
-            sys_write(STDOUT_FILENO, buf, (uint32_t)n);
+            if (put_out(buf, (uint32_t)n) < 0) { status = 1; break; }
             if (len) sys_write(STDOUT_FILENO, line, len);
         }
         if (p[1].revents) {

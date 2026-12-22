@@ -37,6 +37,7 @@ static const char* from;
 static const char* addsuf = "";
 static const char* prefix = "x";
 static const char* infile;  // 0 for standard input
+static uint32_t infile_id;  // which file it is, whatever a name's case or path
 static sp_suffix_t suf;
 static int suffix_too_long, nfiles;
 
@@ -177,7 +178,8 @@ static void open_piece(void) {
         sys_exit(1);
     }
     snprintf(oname, sizeof oname, "%s%s%s", prefix, text, addsuf);
-    if (infile && !strcmp(infile, oname)) {
+    dirent_t d;
+    if (infile && sys_stat(oname, &d) >= 0 && d.id == infile_id) {
         dprintf(STDERR_FILENO, "split: '%s' would overwrite input; aborting\n", oname);
         sys_exit(1);
     }
@@ -329,6 +331,8 @@ int main(int argc, char** argv) {
             else dprintf(STDERR_FILENO, "split: cannot open '%s' for reading: %s\n", infile, strerror(fd));
             return 1;
         }
+        dirent_t d;
+        if (sys_stat(infile, &d) >= 0) infile_id = d.id;
     }
 
     uint64_t left = units;

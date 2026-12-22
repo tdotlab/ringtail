@@ -466,6 +466,8 @@ def _peer_tests(m, p, prompt, t):
         ("a bad IP checksum", ipv4(PEER_IP, GUEST_IP, echo_request(1, 1, b"x" * 20), bad_csum=True)),
         ("a bad ICMP checksum", ipv4(PEER_IP, GUEST_IP, echo_request(1, 2, b"x" * 20, bad_csum=True))),
         ("a packet longer than its frame", ipv4(PEER_IP, GUEST_IP, echo_request(1, 3, b"x" * 20), total=200)),
+        ("a packet a byte over the MTU", ipv4(PEER_IP, GUEST_IP, echo_request(1, 10, b"x" * 1473))),
+        ("one of all the card lets by", ipv4(PEER_IP, GUEST_IP, echo_request(1, 11, b"x" * 1476))),
         ("a first fragment", ipv4(PEER_IP, GUEST_IP, echo_request(1, 4, b"x" * 24), frag=0x2000)),
         ("a later fragment", ipv4(PEER_IP, GUEST_IP, echo_request(1, 5, b"x" * 24), frag=3)),
         ("a ping for another address", ipv4(PEER_IP, bytes([10, 0, 2, 99]), echo_request(1, 6, b"x"))),
@@ -594,8 +596,11 @@ def udp_tests(m, p, prompt, t):
                                ("shorter than its header", GUEST_IP, GUEST_MAC, {"length": 7})]:
         udp_to(dst, mac, 9999, **kw)
         t.check(f"[peer] but not one {what}", p.expect(timeout=0.4) is None)
+    udp_to(GUEST_IP, GUEST_MAC, 0)
+    f = p.expect(lambda f: f[12:14] == b"\x08\x00" and f[23] == 1 and f[34:36] == b"\x03\x03", timeout=1)
+    t.check("[peer] port 0 is closed too", f is not None)
     after = udp_counters(m.run("net"))
-    t.check("[peer] net counts those for closed ports", before and after and after["closed"] - before["closed"] == 3,
+    t.check("[peer] net counts those for closed ports", before and after and after["closed"] - before["closed"] == 4,
             f"{before} -> {after}")
 
     # A program of the guest's own, echoing what we send it.

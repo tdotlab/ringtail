@@ -602,8 +602,10 @@ int file_write(int fd, const void* ubuf, uint32_t len) {
             if ((uint32_t)n < chunk) break;  // the readers went away, or the connection or terminal did
             continue;
         }
-        if (f->flags & O_APPEND) f->offset = diskfs_size(f->node);
-        int n = diskfs_pwrite(f->node, bounce, chunk, f->offset);
+        // The end is found and written to in one step: two tasks that
+        // each opened the file to append must not both find the same end.
+        int n = f->flags & O_APPEND ? diskfs_append(f->node, bounce, chunk, &f->offset)
+                                    : diskfs_pwrite(f->node, bounce, chunk, f->offset);
         if (n <= 0) { err = n; break; }
         f->offset += (uint32_t)n;
         done += (uint32_t)n;
